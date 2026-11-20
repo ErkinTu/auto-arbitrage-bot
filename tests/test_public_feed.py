@@ -164,6 +164,9 @@ def test_feed_returns_market_deviation(client) -> None:
         "verdict": "good",
         "mileage_accounted": True,
         "mileage_range": "50–100 тыс. км",
+        "confidence_score": 82,
+        "confidence_level": "good",
+        "confidence_parts": {"samples": 37, "spread": 25, "mileage": 20},
     }
     assert item["source"] == "mashina"
 

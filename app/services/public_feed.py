@@ -35,6 +35,7 @@ from app.core.config import get_settings
 from app.models import BestPin, Brand, CarModel, DailyMarketStat, Listing, ListingPriceHistory, ParserRun, Source
 from app.services.exchange import get_latest_usd_rate
 from app.services import best_picks, public_ids, same_car
+from app.services.confidence import confidence_parts, confidence_score
 from app.services.images import real_photo
 from app.services.normalizer import MAX_PLAUSIBLE_PRICE_USD, MIN_PLAUSIBLE_PRICE_USD
 from app.services.regions import REGION_LABELS, is_foreign, region_matches, region_of
@@ -278,6 +279,8 @@ def _latest_stat_rows(
             S.mileage_bucket,
             S.stat_date,
             S.avg_price_usd,
+            S.min_price_usd,
+            S.max_price_usd,
             S.sample_count,
             func.max(S.stat_date)
             .over(partition_by=(S.brand_id, S.car_model_id, S.year, S.mileage_bucket))
@@ -306,6 +309,16 @@ def _latest_stat_rows(
         if row.stat_date == row.max_all:
             by_triple.setdefault(triple, []).append(row)
     return by_bucket, by_triple
+
+
+def _group_spread(group: list, total: int) -> float | None:
+    """(max − min) / средняя, взвешенно по образцам строк; None — считать нечем."""
+    parts = [
+        (float(row.max_price_usd) - float(row.min_price_usd)) / float(row.avg_price_usd) * row.sample_count
+        for row in group
+        if row.avg_price_usd and float(row.avg_price_usd) > 0
+    ]
+    return sum(parts) / total if parts and total else None
 
 
 def batch_market_estimates(
@@ -376,6 +389,7 @@ def batch_market_estimates(
                 MarketEstimate(
                     avg_usd=sum(float(row.avg_price_usd) * row.sample_count for row in group) / total,
                     samples=total,
+                    spread=_group_spread(group, total),
                 )
                 if group and total >= min_samples
                 else None
@@ -436,14 +450,23 @@ def _market(listing: Listing, estimate) -> dict | None:
     # Не выдумываем «−80% к рынку»: оценки просто нет, как и в боте.
     if abs(percent) > get_settings().bot_max_below_market_percent:
         return None
+    accounted, mileage_range = mileage_basis(listing.mileage_km, listing.year)
+    score, level = confidence_score(
+        samples=estimate.samples, spread=estimate.spread, mileage_accounted=accounted
+    )
     return {
         "avg_price_usd": round(estimate.avg_usd),
         "samples": estimate.samples,
         "diff_usd": round(diff),
         "diff_percent": round(percent, 1),
         "verdict": _verdict(percent),
-        "mileage_accounted": mileage_basis(listing.mileage_km, listing.year)[0],
-        "mileage_range": mileage_basis(listing.mileage_km, listing.year)[1],
+        "mileage_accounted": accounted,
+        "mileage_range": mileage_range,
+        "confidence_score": score,
+        "confidence_level": level,
+        "confidence_parts": confidence_parts(
+            samples=estimate.samples, spread=estimate.spread, mileage_accounted=accounted
+        ),
     }
 
 

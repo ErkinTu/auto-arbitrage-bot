@@ -522,6 +522,11 @@ class PublicMarket(BaseModel):
     # не учтён (не указан или выше 300 тыс.) — сайт пишет это и красит бейдж серым.
     mileage_accounted: bool = False
     mileage_range: str | None = None
+    # Индекс достоверности 0–100 (services/confidence.py) и баллы по составляющим
+    # (samples / spread / mileage) для блока «Как посчитано».
+    confidence_score: int = 0
+    confidence_level: Literal["high", "good", "medium", "low"] = "low"
+    confidence_parts: dict[str, int] = {}
 
 
 class PublicDescription(BaseModel):

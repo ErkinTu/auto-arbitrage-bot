@@ -91,6 +91,8 @@ class MarketEstimate:
 
     avg_usd: float
     samples: int
+    # Разброс цен когорты (max − min) / средняя — для индекса достоверности сайта; боту не нужен.
+    spread: float | None = None
 
 
 def find_new_listings(
