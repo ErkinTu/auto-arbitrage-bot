@@ -10,6 +10,12 @@ from app.bot.db import FilterDTO
 from app.services.filter_presets import BASE_PRESET_CODE, presets
 from app.services.plans import PLANS
 
+def lifetime_offer_kb() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="♾ Забронировать место и оплатить", callback_data=LifetimeCB(action="buy"))
+    return builder.as_markup()
+
+
 def pay_kb(url: str, label: str) -> InlineKeyboardMarkup:
     """Одна кнопка-ссылка на страницу оплаты Finik (QR / банковское приложение)."""
     builder = InlineKeyboardBuilder()
@@ -21,13 +27,22 @@ class PlanCB(CallbackData, prefix="plan"):
     code: str  # код тарифа из services/plans.py
 
 
-def plans_kb() -> InlineKeyboardMarkup:
+class LifetimeCB(CallbackData, prefix="lt"):
+    """Пожизненный доступ «Основатель»: offer — условия, buy — резерв и ссылка."""
+
+    action: str  # offer | buy
+
+
+def plans_kb(lifetime_label: str | None = None) -> InlineKeyboardMarkup:
     """Меню тарифов: по кнопке на план, в порядке реестра (рекомендуемый первым).
 
     По одной кнопке в строку: в подписи и срок, и скорость, и цена — в два
-    столбца это не читается на телефоне.
+    столбца это не читается на телефоне. `lifetime_label` — кнопка места
+    «Основателя» первой строкой, пока идёт продажа.
     """
     builder = InlineKeyboardBuilder()
+    if lifetime_label:
+        builder.button(text=lifetime_label, callback_data=LifetimeCB(action="offer"))
     for plan in PLANS:
         builder.button(text=plan.button_label, callback_data=PlanCB(code=plan.code))
     builder.adjust(1)

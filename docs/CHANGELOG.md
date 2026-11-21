@@ -7,6 +7,14 @@
 
 ---
 
+## 2026-11-21 — основа пожизненного доступа «Основатель» (2 000 мест)
+
+Ветка `feature/lifetime-seats`, не выкачено, продажа выключена флагом. Таблица `lifetime_seats`,
+`services/lifetime.py` (этапы $100/$150/$200, резерв места на время оплаты, номер по webhook,
+ручная выдача/отзыв), кнопка «♾ Навсегда» в /subscribe, `GET /api/v1/public/lifetime`,
+автоодобрение заявок в закрытую группу основателей, CLI `lifetime-status|grant|revoke`, тесты
+`tests/test_lifetime.py`. Почему так и вопросы владельцу — `docs/payments/LIFETIME_SEATS.md`.
+
 ## 2026-11-19 — оценка по типу топлива
 
 Решение владельца: в «Оценить авто» — переключатель топлива. `fuel=petrol|petrol_gas|hybrid|electric|diesel`

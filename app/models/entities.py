@@ -747,6 +747,65 @@ class AccessBlock(Base):
     )
 
 
+class LifetimeSeat(Base, TimestampMixin):
+    """Место «Основателя» — пожизненный доступ, ограниченный тираж (2 000 мест).
+
+    Одна строка = одна попытка купить место. Жизненный цикл:
+    `reserved` (заведён платёж, место держим `reserved_until`) → `active`
+    (webhook подтвердил оплату, выдан номер `seat_no`) → `revoked` (снято
+    вручную: возврат, нарушение правил). Просроченный резерв остаётся
+    `reserved` с прошедшим `reserved_until` и в подсчёт мест не входит.
+
+    Почему не колонка на `bot_users`: место — это товар с ценой, курсом,
+    этапом продажи и номером, а резерв нужен ДО оплаты (иначе 2 000 мест
+    продались бы с перебором: Finik подтверждает через минуты). Логика —
+    `services/lifetime.py`, разбор — `docs/payments/LIFETIME_SEATS.md`.
+    """
+
+    __tablename__ = "lifetime_seats"
+    __table_args__ = (
+        # Номер места уникален; у резерва его ещё нет.
+        Index(
+            "ux_lifetime_seats_seat_no",
+            "seat_no",
+            unique=True,
+            postgresql_where=text("seat_no IS NOT NULL"),
+            sqlite_where=text("seat_no IS NOT NULL"),
+        ),
+        # Одно действующее место на человека.
+        Index(
+            "ux_lifetime_seats_active_user",
+            "user_id",
+            unique=True,
+            postgresql_where=text("status = 'active'"),
+            sqlite_where=text("status = 'active'"),
+        ),
+        Index("ix_lifetime_seats_status_reserved", "status", "reserved_until"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("bot_users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    payment_id: Mapped[int | None] = mapped_column(
+        ForeignKey("payments.id", ondelete="SET NULL"), unique=True
+    )
+    status: Mapped[str] = mapped_column(String(16), nullable=False)  # reserved|active|revoked
+    seat_no: Mapped[int | None] = mapped_column(Integer)
+    stage: Mapped[int] = mapped_column(Integer, nullable=False)  # номер этапа цены (1, 2, 3)
+    price_usd: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    price_kgs: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    # Курс НБКР, по которому цена в $ переведена в сомы (NULL — цена в сомах задана явно).
+    fx_rate: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
+    origin: Mapped[str] = mapped_column(String(20), nullable=False)  # payment | manual
+    reserved_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    note: Mapped[str | None] = mapped_column(String(255))
+    # Закрытая группа основателей: когда бот одобрил заявку на вступление.
+    group_joined_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class WatchedListing(Base):
     """Объявления, которые сайт недавно запрашивал по id (избранное в браузере).
 

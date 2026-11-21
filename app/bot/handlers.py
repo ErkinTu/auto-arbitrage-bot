@@ -12,7 +12,7 @@ from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InputMediaPhoto, Message
+from aiogram.types import CallbackQuery, ChatJoinRequest, InputMediaPhoto, Message
 
 from app.bot import db, photo_upload, photos, throttle
 from app.services.site_tg_login import parse_nonce as parse_login_nonce
@@ -39,6 +39,7 @@ from app.bot.keyboards import (
     ModelCB,
     CUSTOM_PRESET,
     PercentCB,
+    LifetimeCB,
     PlanCB,
     PresetCB,
     RegionCB,
@@ -58,6 +59,7 @@ from app.bot.keyboards import (
     without_best_rows,
     without_digest_rows,
     filters_kb,
+    lifetime_offer_kb,
     pay_kb,
     plans_kb,
     presets_kb,
@@ -65,6 +67,11 @@ from app.bot.keyboards import (
     trial_kb,
 )
 from app.bot.messages import (
+    lifetime_button_label,
+    lifetime_confirm_text,
+    lifetime_offer_text,
+    lifetime_status_text,
+    lifetime_unavailable_text,
     SITE_LOGIN_RESULT_TEXTS,
     site_login_prompt_text,
     filter_updated_text,
@@ -166,6 +173,14 @@ async def cmd_start(message: Message, command: CommandObject | None = None) -> N
     nonce = parse_login_nonce(command.args if command else None)
     if nonce is not None:
         await _site_login_prompt(message, nonce)
+        return
+
+    # Кнопка «Купить место» на сайте (`lifetime` или `lifetime_<метка страницы>`): сразу
+    # экран места «Основатель», без онбординга. Метка уже записана в start_source.
+    payload = (command.args or "") if command else ""
+    if payload == LIFETIME_START or payload.startswith(f"{LIFETIME_START}_"):
+        await message.answer(start_text(), reply_markup=main_menu_kb())
+        await _send_lifetime_offer(message, message.from_user.id)
         return
 
     # Постоянное меню едет с первым же сообщением: reply-клавиатура держится в
@@ -373,6 +388,11 @@ async def _send_plans(message: Message, info, telegram_id: int | None = None) ->
     """`telegram_id` - когда `message` бота (кнопка меню), а не человека."""
     settings = get_settings()
     telegram_id = telegram_id if telegram_id is not None else message.from_user.id
+    if info is not None and getattr(info, "lifetime_seat_no", None) is not None:
+        # Основателю тарифы не нужны: доступ без срока (и горизонт до 2100 года
+        # всё равно отбил бы покупку месяца).
+        await message.answer(lifetime_status_text(getattr(info, "lifetime_seat_no", None)))
+        return
     if info is not None and info.access_status == "member":
         # Участнику группы платить нечем и незачем — до вайтлиста оплаты не
         # доходим, иначе он получил бы «оплата скоро», хотя доступ у него есть.
@@ -391,7 +411,135 @@ async def _send_plans(message: Message, info, telegram_id: int | None = None) ->
 
     # Первый шаг — сетка тарифов: условия человек узнаёт ДО оплаты, а точные
     # даты — на экране подтверждения (второй шаг, cb_plan_selected).
-    await message.answer(subscribe_menu_text(), reply_markup=plans_kb())
+    lifetime_label = None
+    if settings.lifetime_sale_enabled:  # выключена — даже не считаем места
+        sale = await asyncio.to_thread(db.lifetime_sale_snapshot)
+        lifetime_label = lifetime_button_label(sale) if sale.is_open else None
+    await message.answer(subscribe_menu_text(), reply_markup=plans_kb(lifetime_label))
+
+
+# Deep-link покупки места с сайта: t.me/<бот>?start=lifetime_<метка>.
+LIFETIME_START = "lifetime"
+
+
+async def _send_lifetime_offer(message: Message, telegram_id: int) -> None:
+    """Экран места «Основатель» (условия + кнопка брони) или честное «сейчас нельзя»."""
+    settings = get_settings()
+    info = await asyncio.to_thread(db.get_subscription_info, telegram_id)
+    seat_no = getattr(info, "lifetime_seat_no", None)
+    if seat_no is not None:
+        await message.answer(lifetime_unavailable_text("already_has", seat_no=seat_no))
+        return
+    if not settings.subscription_allowed_for(telegram_id):
+        await message.answer(SUBSCRIPTION_UNAVAILABLE_TEXT)
+        return
+    sale = await asyncio.to_thread(db.lifetime_sale_snapshot)
+    if not sale.is_open:
+        await message.answer(lifetime_unavailable_text(sale.status, sale))
+        return
+    await message.answer(lifetime_offer_text(sale), reply_markup=lifetime_offer_kb())
+
+
+@router.callback_query(LifetimeCB.filter())
+async def cb_lifetime(callback: CallbackQuery, callback_data: LifetimeCB) -> None:
+    """Место «Основателя»: offer — условия без резерва, buy — резерв и ссылка Finik."""
+    settings = get_settings()
+    telegram_id = callback.from_user.id
+    info = await asyncio.to_thread(db.get_subscription_info, telegram_id)
+    if info is not None and getattr(info, "lifetime_seat_no", None) is not None:
+        await callback.answer()
+        await callback.message.answer(
+            lifetime_unavailable_text("already_has", seat_no=getattr(info, "lifetime_seat_no", None))
+        )
+        return
+    if not settings.subscription_allowed_for(telegram_id):
+        await callback.answer()
+        await callback.message.answer(SUBSCRIPTION_UNAVAILABLE_TEXT)
+        return
+
+    if callback_data.action == "offer":
+        await callback.answer()
+        await _send_lifetime_offer(callback.message, telegram_id)
+        return
+
+    with throttle.exclusive(("payment", telegram_id)) as ok:
+        if not ok:
+            await callback.answer(throttle.BUSY_TEXT)
+            return
+        await callback.answer()
+        await _send_lifetime_payment_link(callback)
+
+
+async def _send_lifetime_payment_link(callback: CallbackQuery) -> None:
+    settings = get_settings()
+    telegram_id = callback.from_user.id
+    # Повторное нажатие в пределах резерва — та же ссылка: новый резерв погасил
+    # бы прежний, и в Finik копились бы ссылки на одно и то же место.
+    cached = _payment_links.get((telegram_id, LIFETIME_LINK_KEY))
+    if cached is not None:
+        created, draft, url = cached
+        reuse_seconds = min(settings.bot_payment_reuse_minutes, settings.lifetime_reservation_minutes) * 60
+        if time.monotonic() - created < reuse_seconds:
+            await callback.message.answer(
+                lifetime_confirm_text(draft, settings.lifetime_reservation_minutes),
+                reply_markup=pay_kb(url, f"💳 Оплатить {int(draft.price_kgs)} сом"),
+            )
+            return
+        _payment_links.pop((telegram_id, LIFETIME_LINK_KEY), None)
+
+    try:
+        draft = await asyncio.to_thread(db.create_lifetime_payment, telegram_id)
+    except LookupError:
+        await callback.message.answer(subscribe_error_text())
+        return
+    if not draft.ok:
+        sale = await asyncio.to_thread(db.lifetime_sale_snapshot)
+        await callback.message.answer(
+            lifetime_unavailable_text(draft.reason, sale, seat_no=draft.seat_no)
+        )
+        return
+
+    result = await asyncio.to_thread(
+        init_payment,
+        order_id=draft.order_id,
+        amount=draft.price_kgs,
+        description="Пожизненный доступ «Основатель»",
+    )
+    if not result.ok or not result.redirect_url:
+        # Резерв истечёт сам через LIFETIME_RESERVATION_MINUTES.
+        await callback.message.answer(subscribe_error_text())
+        return
+    _payment_links[(telegram_id, LIFETIME_LINK_KEY)] = (
+        time.monotonic(),
+        draft,
+        result.redirect_url,
+    )
+    await callback.message.answer(
+        lifetime_confirm_text(draft, settings.lifetime_reservation_minutes),
+        reply_markup=pay_kb(result.redirect_url, f"💳 Оплатить {int(draft.price_kgs)} сом"),
+    )
+
+
+@router.chat_join_request()
+async def on_lifetime_group_join(request: ChatJoinRequest) -> None:
+    """Заявка в закрытую группу основателей: одобряем только владельцев места.
+
+    Ссылка-приглашение с заявкой (а не «одна ссылка на человека»): утёкшая
+    ссылка ничего не даёт — решает бот по `lifetime_seats`. Заявки в другие
+    чаты (бот может быть админом и там) не трогаем.
+    """
+    settings = get_settings()
+    group_id = settings.lifetime_group_chat_id.strip()
+    if not group_id or str(request.chat.id) != group_id:
+        return
+    allowed = await asyncio.to_thread(db.lifetime_join_allowed, request.from_user.id)
+    try:
+        if allowed:
+            await request.approve()
+        else:
+            await request.decline()
+    except TelegramAPIError:
+        logger.exception("lifetime group: join request of %s failed", request.from_user.id)
 
 
 @router.callback_query(PlanCB.filter())
@@ -428,7 +576,9 @@ async def cb_plan_selected(callback: CallbackQuery, callback_data: PlanCB) -> No
 # а не заводит новый pending + запрос в Finik (п. К8: мусор в `payments`,
 # `payment_created` на каждое нажатие в воронке, нагрузка на чужой API).
 # Память процесса: после рестарта — просто новый платёж, как раньше.
-_payment_links: dict[tuple[int, str], tuple[float, db.PaymentDraft, str]] = {}
+_payment_links: dict[tuple[int, str], tuple[float, object, str]] = {}
+# Ключ ссылки места «Основателя» в том же кэше (код тарифа не совпадёт).
+LIFETIME_LINK_KEY = "lifetime"
 
 
 async def _reused_payment(telegram_id: int, plan_code: str):
@@ -517,6 +667,7 @@ def _status_text(info) -> str:
         schedule=info.schedule,
         tier=info.tier,
         paused_at=info.paused_at,
+        lifetime_seat_no=getattr(info, "lifetime_seat_no", None),
     )
 
 

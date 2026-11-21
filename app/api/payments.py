@@ -23,12 +23,13 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.bot.messages import paid_text
+from app.bot.messages import lifetime_paid_text, paid_text
 from app.core.config import get_settings
 from app.db.session import get_session
 from app.models import Payment
 from app.services.access_schedule import full_speed_starts_at, schedule_for_user
 from app.services.finik import verify_webhook
+from app.services.lifetime import LIFETIME_PLAN_CODE, active_seat
 from app.services.plans import plan_for_code
 from app.services.subscription import apply_paid_payment
 
@@ -129,6 +130,18 @@ async def finik_webhook(
         raw_callback=payload,
     )
     telegram_id = user.telegram_id
+    if payment.plan_code == LIFETIME_PLAN_CODE:
+        session.flush()  # без него при autoflush=False место ещё не видно запросу
+        seat = active_seat(session, user.id)
+        seat_no = seat.seat_no if seat is not None else None
+        session.commit()
+        text = lifetime_paid_text(
+            seat_no,
+            get_settings().lifetime_group_invite_link or None,
+        )
+        background.add_task(_notify_paid, telegram_id, text)
+        return _ok("lifetime seat activated")
+
     expires = user.subscription_expires_at
     plan = plan_for_code(payment.plan_code)
     session.commit()

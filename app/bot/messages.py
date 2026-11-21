@@ -682,6 +682,7 @@ def status_text(
     schedule: tuple[ScheduleEntry, ...] | list[ScheduleEntry] = (),
     tier: str | None = None,
     paused_at=None,
+    lifetime_seat_no: int | None = None,
 ) -> str:
     """Мой доступ. Подписчику показываем РАСПИСАНИЕ, а не только дату.
 
@@ -693,6 +694,12 @@ def status_text(
     `paused_at` — пауза (/pause): строка о ней идёт ПЕРВОЙ, это и есть ответ на
     «почему тихо».
     """
+    if lifetime_seat_no is not None:
+        # Расписание до 2100 года и «продлить» основателю не показываем.
+        text = lifetime_status_text(lifetime_seat_no)
+        if paused_at is not None:
+            return f"⏸ Уведомления на паузе с {_local_dt(paused_at)}. Включить: /play\n\n{text}"
+        return text
     text = _access_status_text(
         access_status=access_status,
         expires_at=expires_at,
@@ -768,6 +775,82 @@ def paid_text(plan: Plan, expires_at, full_speed_from=None) -> str:
 
 def _fmt_int(value: int) -> str:
     return f"{value:,}".replace(",", " ")
+
+
+# --- Пожизненный доступ «Основатель» (`services/lifetime.py`) -----------------
+# Тексты — черновик основы: финальные формулировки и «что входит / что будет,
+# если сервис изменится» — за владельцем (`docs/payments/LIFETIME_SEATS.md`).
+
+def lifetime_button_label(state) -> str:
+    """Кнопка в /subscribe: цена в $ и в сомах + сколько мест осталось."""
+    return (
+        f"♾ Навсегда · ${_fmt_int(int(state.stage.price_usd))} "
+        f"({_fmt_int(int(state.price_kgs))} сом) · осталось {_fmt_int(state.left)}"
+    )
+
+
+def lifetime_offer_text(state) -> str:
+    """Экран предложения: условия ДО заведения платежа."""
+    lines = [
+        "♾ <b>Пожизненный доступ «Основатель»</b>",
+        "",
+        f"Мест всего {_fmt_int(state.total)}, осталось <b>{_fmt_int(state.left)}</b>.",
+        f"Цена сейчас: <b>${_fmt_int(int(state.stage.price_usd))}</b> "
+        f"= {_fmt_int(int(state.price_kgs))} сом (курс НБКР на сегодня).",
+    ]
+    if state.stage_ends_at is not None:
+        lines.append(
+            f"Эта цена действует до {_local_dt(state.stage_ends_at)} "
+            "или пока не разберут места этапа."
+        )
+    lines += [
+        "",
+        "Что входит: все уведомления на полной скорости, без продлений и без срока.",
+        "Каждому — номер места.",
+        "",
+        "Нажмите «Оплатить» - место держим за вами, пока идёт оплата.",
+    ]
+    return "\n".join(lines)
+
+
+def lifetime_confirm_text(draft, minutes: int) -> str:
+    return (
+        f"♾ Место «Основателя» за <b>${_fmt_int(int(draft.price_usd))}</b> "
+        f"({_fmt_int(int(draft.price_kgs))} сом) забронировано на {minutes} мин.\n"
+        "Номер места присвоим сразу после оплаты."
+    )
+
+
+def lifetime_unavailable_text(reason: str, state=None, seat_no: int | None = None) -> str:
+    if reason == "already_has":
+        return f"♾ У вас уже есть пожизненный доступ - место №{seat_no}."
+    if reason == "not_started" and state is not None and state.starts_at is not None:
+        return f"♾ Продажа мест «Основателя» начнётся {_local_dt(state.starts_at)}."
+    if reason == "sold_out":
+        return (
+            "♾ Все места «Основателя» сейчас разобраны или в процессе оплаты. "
+            "Если кто-то не оплатит, место освободится в течение часа."
+        )
+    return "♾ Продажа мест «Основателя» сейчас закрыта."
+
+
+def lifetime_paid_text(seat_no: int | None, group_link: str | None) -> str:
+    """Сообщение после оплаты места (шлёт webhook)."""
+    number = f" №{seat_no}" if seat_no is not None else ""
+    text = (
+        f"✅ Оплата получена. Вы - Основатель{number}!\n"
+        "Пожизненный доступ открыт, все уведомления на полной скорости."
+    )
+    if group_link:
+        text += (
+            f"\n\nЗакрытая группа основателей: {group_link}\n"
+            "Подайте заявку - бот одобрит её автоматически."
+        )
+    return text + "\nНастроить уведомления - /add_filter"
+
+
+def lifetime_status_text(seat_no: int) -> str:
+    return f"♾ Пожизненный доступ «Основатель», место №{seat_no}. Полная скорость, без срока."
 
 
 def card_title(p: PendingNotification) -> str:
