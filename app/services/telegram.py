@@ -136,3 +136,31 @@ def send_message(
         return SendOutcome.FAILED
 
     return SendOutcome.FAILED
+
+
+def remove_chat_member(chat_id: int | str, user_id: int) -> bool:
+    """Удаляет человека из группы (ban + сразу unban — чтобы мог вернуться по заявке).
+
+    Нужна при отзыве места «Основателя» (`cli.py lifetime-revoke`): доступ к
+    группе держит не ссылка, а заявка, которую бот одобряет по `lifetime_seats`.
+    """
+    token = get_settings().telegram_bot_token
+    if not token:
+        return False
+    base = f"https://api.telegram.org/bot{token}"
+    try:
+        banned = httpx.post(
+            f"{base}/banChatMember", json={"chat_id": chat_id, "user_id": user_id}, timeout=10.0
+        )
+        if banned.status_code != 200:
+            logger.error("banChatMember %s in %s failed: %s", user_id, chat_id, _describe(banned))
+            return False
+        httpx.post(
+            f"{base}/unbanChatMember",
+            json={"chat_id": chat_id, "user_id": user_id, "only_if_banned": True},
+            timeout=10.0,
+        )
+    except httpx.HTTPError:
+        logger.exception("failed to remove %s from chat %s", user_id, chat_id)
+        return False
+    return True

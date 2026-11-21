@@ -323,6 +323,90 @@ def command_grant_subscription(args: argparse.Namespace) -> None:
         )
 
 
+def command_lifetime_status(_: argparse.Namespace) -> None:
+    """Продажа мест «Основатель»: продано, в резерве, этап и цена (только чтение)."""
+    from app.services.lifetime import sale_state
+
+    with SessionLocal() as session:
+        state = sale_state(session)
+    print(
+        f"status={state.status} sold={state.sold} reserved={state.reserved} "
+        f"left={state.left}/{state.total} stage={state.stage.no} "
+        f"price=${state.stage.price_usd} = {state.price_kgs} KGS (rate {state.fx_rate})"
+    )
+
+
+def command_lifetime_grant(args: argparse.Namespace) -> None:
+    """Выдаёт место вручную: потерянный webhook (--order-id) или продажа мимо Finik.
+
+    С `--order-id` — тот же путь, что у webhook (платёж → paid, номер места по
+    очереди). Без него — ручное место с ценой `--price-usd` (0 = подарок).
+    """
+    from decimal import Decimal
+
+    from sqlalchemy import select
+
+    from app.models import BotUser, Payment
+    from app.services.lifetime import LIFETIME_PLAN_CODE, active_seat, grant_manual_seat
+    from app.services.subscription import apply_paid_payment
+
+    with SessionLocal() as session:
+        user = session.scalar(select(BotUser).where(BotUser.telegram_id == args.telegram_id))
+        if user is None:
+            print(f"Bot user with telegram_id={args.telegram_id} not found.")
+            return
+        if args.order_id:
+            payment = session.scalar(select(Payment).where(Payment.order_id == args.order_id))
+            if payment is None or payment.user_id != user.id:
+                print("Payment not found for this user.")
+                return
+            if payment.plan_code != LIFETIME_PLAN_CODE or payment.status == "paid":
+                print(f"Payment is {payment.plan_code}/{payment.status} - nothing to do.")
+                return
+            apply_paid_payment(
+                session, payment, provider_txn_id=None, raw_callback={"manual": args.note or True}
+            )
+            seat = active_seat(session, user.id)
+        else:
+            seat = grant_manual_seat(
+                session,
+                user,
+                price_usd=Decimal(str(args.price_usd)),
+                note=args.note or None,
+                now=utcnow(),
+            )
+        session.commit()
+        print(f"telegram_id={args.telegram_id}: lifetime seat #{seat.seat_no if seat else '?'}")
+
+
+def command_lifetime_revoke(args: argparse.Namespace) -> None:
+    """Снимает место (возврат денег, нарушение правил); номер не освобождается."""
+    from sqlalchemy import select
+
+    from app.models import BotUser
+    from app.services.lifetime import revoke_seat
+    from app.services.telegram import remove_chat_member
+
+    with SessionLocal() as session:
+        user = session.scalar(select(BotUser).where(BotUser.telegram_id == args.telegram_id))
+        if user is None:
+            print(f"Bot user with telegram_id={args.telegram_id} not found.")
+            return
+        seat = revoke_seat(session, user, reason=args.reason, now=utcnow())
+        if seat is None:
+            print("No active lifetime seat.")
+            return
+        session.commit()
+        print(
+            f"telegram_id={args.telegram_id}: seat #{seat.seat_no} revoked, "
+            f"access until {user.subscription_expires_at:%Y-%m-%d %H:%M} UTC"
+        )
+    group_id = get_settings().lifetime_group_chat_id.strip()
+    if group_id:
+        ok = remove_chat_member(group_id, args.telegram_id)
+        print(f"removed from founders group: {ok}")
+
+
 def command_dev_login(args: argparse.Namespace) -> None:
     """Ссылки входа на сайт за тестовых пользователей — для локальной проверки ролей.
 
@@ -756,6 +840,21 @@ def parser() -> argparse.ArgumentParser:
     )
     grant.add_argument("--note", default="", help="Free-text reason, printed to the log only")
     grant.set_defaults(func=command_grant_subscription)
+
+    lt_status = sub.add_parser("lifetime-status", help="Founder seats: sold/reserved/stage/price")
+    lt_status.set_defaults(func=command_lifetime_status)
+    lt_grant = sub.add_parser(
+        "lifetime-grant", help="Grant a founder seat (lost webhook via --order-id, or manual sale)"
+    )
+    lt_grant.add_argument("--telegram-id", type=int, required=True)
+    lt_grant.add_argument("--order-id", default="", help="Pending lifetime payment to confirm")
+    lt_grant.add_argument("--price-usd", type=float, default=0, help="Manual sale price, 0 = gift")
+    lt_grant.add_argument("--note", default="")
+    lt_grant.set_defaults(func=command_lifetime_grant)
+    lt_revoke = sub.add_parser("lifetime-revoke", help="Revoke a founder seat (refund, abuse)")
+    lt_revoke.add_argument("--telegram-id", type=int, required=True)
+    lt_revoke.add_argument("--reason", required=True)
+    lt_revoke.set_defaults(func=command_lifetime_revoke)
 
     maintenance = sub.add_parser(
         "lalafo-maintenance",

@@ -71,6 +71,7 @@ from app.services.events import (
 )
 from app.services.filter_brands import pack_brand_ids, unpack_brand_ids
 from app.services.filter_presets import base_preset, find_preset, load_brand_groups
+from app.services import lifetime
 from app.services.plans import TIER_FULL, effective_tier, find_plan
 from app.services.referral import (
     ReferralStats,
@@ -297,6 +298,8 @@ class SubscriptionInfo:
     schedule: tuple[ScheduleEntry, ...] = ()
     full_speed_from: datetime | None = None
     paused_at: datetime | None = None
+    # Номер места «Основателя» (пожизненный доступ); None — места нет.
+    lifetime_seat_no: int | None = None
 
 
 def get_subscription_info(telegram_id: int) -> SubscriptionInfo | None:
@@ -320,7 +323,33 @@ def get_subscription_info(telegram_id: int) -> SubscriptionInfo | None:
             schedule=tuple(entries),
             full_speed_from=full_speed_starts_at(entries),
             paused_at=user.paused_at,
+            lifetime_seat_no=seat.seat_no if (seat := lifetime.active_seat(session, user.id)) else None,
         )
+
+
+def lifetime_sale_snapshot() -> lifetime.SaleState:
+    """Состояние продажи мест «Основатель» — для кнопки и экрана /subscribe."""
+    with SessionLocal() as session:
+        return lifetime.sale_state(session)
+
+
+def create_lifetime_payment(telegram_id: int) -> lifetime.LifetimeDraft:
+    """Резерв места + pending-платёж (цена — из этапа, НЕ из кнопки)."""
+    with SessionLocal() as session:
+        user = session.scalar(select(BotUser).where(BotUser.telegram_id == telegram_id))
+        if user is None:
+            raise LookupError(f"bot user {telegram_id} is not registered")
+        draft = lifetime.reserve_seat(session, user)
+        session.commit()
+        return draft
+
+
+def lifetime_join_allowed(telegram_id: int) -> bool:
+    """Заявка в группу основателей: одобрять только владельцев места."""
+    with SessionLocal() as session:
+        allowed = lifetime.may_join_group(session, telegram_id)
+        session.commit()
+        return allowed
 
 
 @dataclass(slots=True)
