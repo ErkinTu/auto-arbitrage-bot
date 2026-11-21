@@ -175,6 +175,14 @@ async def cmd_start(message: Message, command: CommandObject | None = None) -> N
         await _site_login_prompt(message, nonce)
         return
 
+    # Кнопка «Купить место» на сайте (`lifetime` или `lifetime_<метка страницы>`): сразу
+    # экран места «Основатель», без онбординга. Метка уже записана в start_source.
+    payload = (command.args or "") if command else ""
+    if payload == LIFETIME_START or payload.startswith(f"{LIFETIME_START}_"):
+        await message.answer(start_text(), reply_markup=main_menu_kb())
+        await _send_lifetime_offer(message, message.from_user.id)
+        return
+
     # Постоянное меню едет с первым же сообщением: reply-клавиатура держится в
     # чате, пока её не заменят, так что повторять её в каждом ответе незачем.
     # Витрина — всем и при каждом /start (решение владельца 22.10.2026): три
@@ -410,6 +418,28 @@ async def _send_plans(message: Message, info, telegram_id: int | None = None) ->
     await message.answer(subscribe_menu_text(), reply_markup=plans_kb(lifetime_label))
 
 
+# Deep-link покупки места с сайта: t.me/<бот>?start=lifetime_<метка>.
+LIFETIME_START = "lifetime"
+
+
+async def _send_lifetime_offer(message: Message, telegram_id: int) -> None:
+    """Экран места «Основатель» (условия + кнопка брони) или честное «сейчас нельзя»."""
+    settings = get_settings()
+    info = await asyncio.to_thread(db.get_subscription_info, telegram_id)
+    seat_no = getattr(info, "lifetime_seat_no", None)
+    if seat_no is not None:
+        await message.answer(lifetime_unavailable_text("already_has", seat_no=seat_no))
+        return
+    if not settings.subscription_allowed_for(telegram_id):
+        await message.answer(SUBSCRIPTION_UNAVAILABLE_TEXT)
+        return
+    sale = await asyncio.to_thread(db.lifetime_sale_snapshot)
+    if not sale.is_open:
+        await message.answer(lifetime_unavailable_text(sale.status, sale))
+        return
+    await message.answer(lifetime_offer_text(sale), reply_markup=lifetime_offer_kb())
+
+
 @router.callback_query(LifetimeCB.filter())
 async def cb_lifetime(callback: CallbackQuery, callback_data: LifetimeCB) -> None:
     """Место «Основателя»: offer — условия без резерва, buy — резерв и ссылка Finik."""
@@ -428,12 +458,8 @@ async def cb_lifetime(callback: CallbackQuery, callback_data: LifetimeCB) -> Non
         return
 
     if callback_data.action == "offer":
-        sale = await asyncio.to_thread(db.lifetime_sale_snapshot)
         await callback.answer()
-        if not sale.is_open:
-            await callback.message.answer(lifetime_unavailable_text(sale.status, sale))
-            return
-        await callback.message.answer(lifetime_offer_text(sale), reply_markup=lifetime_offer_kb())
+        await _send_lifetime_offer(callback.message, telegram_id)
         return
 
     with throttle.exclusive(("payment", telegram_id)) as ok:

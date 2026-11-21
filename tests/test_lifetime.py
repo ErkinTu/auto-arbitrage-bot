@@ -294,3 +294,32 @@ def test_public_counter_disabled_by_default() -> None:
     body = client.get("/api/v1/public/lifetime").json()
     assert body["status"] in {"disabled", "no_rate", "open", "not_started"}
     assert body["total"] >= 1 and body["sold"] == 0
+
+
+def test_start_deep_link_opens_lifetime_offer(monkeypatch) -> None:
+    """`/start lifetime_site` с сайта: сразу экран места, без онбординга и витрины."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.bot import handlers
+
+    sale = SimpleNamespace(is_open=True, status="open")
+    calls: list[str] = []
+    monkeypatch.setattr(handlers.db, "handle_start", lambda *a, **k: SimpleNamespace())
+    monkeypatch.setattr(handlers.db, "get_subscription_info", lambda tid: SimpleNamespace(lifetime_seat_no=None))
+    monkeypatch.setattr(handlers.db, "lifetime_sale_snapshot", lambda: sale)
+    monkeypatch.setattr(handlers, "lifetime_offer_text", lambda s: calls.append("offer") or "OFFER")
+    monkeypatch.setattr(handlers, "get_settings", lambda: _settings())
+
+    class _Msg:
+        from_user = SimpleNamespace(id=1, username="u", first_name="U")
+
+        def __init__(self) -> None:
+            self.answers: list[str] = []
+
+        async def answer(self, text, **kwargs):
+            self.answers.append(text)
+
+    msg = _Msg()
+    asyncio.run(handlers.cmd_start(msg, SimpleNamespace(args="lifetime_site_car_abc")))
+    assert calls == ["offer"] and msg.answers[-1] == "OFFER"
