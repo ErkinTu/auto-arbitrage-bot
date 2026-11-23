@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from statistics import median
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, insert, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -18,6 +18,9 @@ from app.services.regions import is_foreign
 # машина сравнивается с почти новыми и выходит «−40% к рынку»), решение 18.11.2026.
 MIN_PLAUSIBLE_MILEAGE_KM = 1000
 MAX_PLAUSIBLE_MILEAGE_KM = 1_000_000
+
+# Пачка для массовых UPDATE/INSERT пересчёта статистики.
+WRITE_CHUNK = 2000
 
 
 def plausible_mileage(mileage_km: int | None, year: int | None, now: datetime | None = None) -> int | None:
@@ -63,14 +66,27 @@ def rebuild_daily_market_stats(
         outlier_min_cohort = settings.outlier_min_cohort
     if outlier_price_median_multiple is None:
         outlier_price_median_multiple = settings.outlier_price_median_multiple
-    # Derived rows are rebuilt from scratch so old model aliases cannot leave stale statistics.
-    session.execute(delete(DailyMarketStat).where(DailyMarketStat.stat_date == stat_date))
-    session.flush()
+    # Сначала читаем и считаем, пишем одним блоком в конце (авария 23.11.2026).
+    # Раньше транзакция открывалась DELETE-ом, затем грузились ORM-объекты всех
+    # объявлений (~1 ГБ у worker-а) и на каждую из ~28 тыс. групп шёл отдельный
+    # SELECT с autoflush: при свопе пауза между запросами превысила
+    # idle_in_transaction_session_timeout и Postgres оборвал сессию.
     # У fresh-only источников (lalafo) проданное авто может висеть is_active=true:
     # в агрегаты идут только объявления, виденные в ленте недавно.
     seen_after = datetime.now(timezone.utc) - timedelta(days=max_last_seen_days)
-    listings = session.scalars(
-        select(Listing).where(
+    listings = session.execute(
+        select(
+            Listing.id,
+            Listing.brand_id,
+            Listing.car_model_id,
+            Listing.generation_id,
+            Listing.year,
+            Listing.mileage_km,
+            Listing.customs_status,
+            Listing.city,
+            Listing.current_price_usd,
+            Listing.price_suspect,
+        ).where(
             Listing.is_active.is_(True),
             Listing.analytics_eligible.is_(True),
             Listing.last_seen_at >= seen_after,
@@ -108,6 +124,7 @@ def rebuild_daily_market_stats(
             cohort_bounds[cohort_key] = (med / k, med * k)
 
     groups: dict[tuple, list[Decimal]] = defaultdict(list)
+    suspect_changes: dict[bool | None, list[int]] = defaultdict(list)
     now = datetime.now(timezone.utc)
     for listing in listings:
         price = Decimal(listing.current_price_usd)
@@ -116,7 +133,7 @@ def rebuild_daily_market_stats(
         # Метка для ленты сайта (Spark за $72 тыс. — не «нет оценки», а скрыт).
         # Пишем только при изменении: иначе каждый пересчёт трогал бы все строки.
         if listing.price_suspect != suspect:
-            listing.price_suspect = suspect
+            suspect_changes[suspect].append(listing.id)
         if suspect:
             continue  # выброс относительно своей когорты — вне avg/median/sample_count
         key = (
@@ -131,44 +148,39 @@ def rebuild_daily_market_stats(
         )
         groups[key].append(price)
 
-    written = 0
+    rows = []
     for key, prices in groups.items():
         brand_id, car_model_id, generation_id, year, bucket, customs_status = key
-        existing = session.scalar(
-            select(DailyMarketStat).where(
-                DailyMarketStat.stat_date == stat_date,
-                DailyMarketStat.brand_id == brand_id,
-                DailyMarketStat.car_model_id == car_model_id,
-                DailyMarketStat.generation_id == generation_id,
-                DailyMarketStat.year == year,
-                DailyMarketStat.mileage_bucket == bucket,
-                DailyMarketStat.customs_status == customs_status,
-            )
-        )
-        avg_price = sum(prices) / len(prices)
         values = sorted(prices)
-        row = existing or DailyMarketStat(
-            stat_date=stat_date,
-            brand_id=brand_id,
-            car_model_id=car_model_id,
-            generation_id=generation_id,
-            year=year,
-            mileage_bucket=bucket,
-            customs_status=customs_status,
-            avg_price_usd=avg_price,
-            median_price_usd=Decimal(str(median(values))),
-            min_price_usd=values[0],
-            max_price_usd=values[-1],
-            sample_count=len(values),
+        rows.append(
+            {
+                "stat_date": stat_date,
+                "brand_id": brand_id,
+                "car_model_id": car_model_id,
+                "generation_id": generation_id,
+                "year": year,
+                "mileage_bucket": bucket,
+                "customs_status": customs_status,
+                "avg_price_usd": sum(values) / len(values),
+                "median_price_usd": Decimal(str(median(values))),
+                "min_price_usd": values[0],
+                "max_price_usd": values[-1],
+                "sample_count": len(values),
+            }
         )
-        row.avg_price_usd = avg_price
-        row.median_price_usd = Decimal(str(median(values)))
-        row.min_price_usd = values[0]
-        row.max_price_usd = values[-1]
-        row.sample_count = len(values)
-        if existing is None:
-            session.add(row)
-        written += 1
 
+    for suspect, ids in suspect_changes.items():
+        for i in range(0, len(ids), WRITE_CHUNK):
+            session.execute(
+                update(Listing)
+                .where(Listing.id.in_(ids[i : i + WRITE_CHUNK]))
+                .values(price_suspect=suspect)
+                .execution_options(synchronize_session="fetch")
+            )
+    # Ключи групп уникальны, а строки за дату удалены — сверять «existing» не с чем.
+    # Derived rows are rebuilt from scratch so old model aliases cannot leave stale statistics.
+    session.execute(delete(DailyMarketStat).where(DailyMarketStat.stat_date == stat_date))
+    for i in range(0, len(rows), WRITE_CHUNK):
+        session.execute(insert(DailyMarketStat), rows[i : i + WRITE_CHUNK])
     session.commit()
-    return written
+    return len(rows)
