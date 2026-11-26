@@ -15,6 +15,7 @@ from app.core.config import get_settings
 from app.core.ratelimit import Policy, client_ip, limiter
 from app.services import site_tg_login
 from app.services.admin_auth import too_many_attempts
+from app.services.access_matrix import capabilities_for
 from app.services.site_auth import (
     SESSION_COOKIE,
     LoginError,
@@ -34,13 +35,14 @@ router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 def _me(viewer: Viewer) -> dict:
     user = viewer.user
     if user is None:
-        return {"role": "guest", "user": None, "access": None}
+        return {"role": "guest", "user": None, "access": None, "capabilities": capabilities_for("guest")}
     access = access_of(user)
     return {
         "role": viewer.role,
         "user": {"telegram_id": user.telegram_id, "username": user.username, "first_name": user.first_name},
         "access": {"status": access.status, "active": access.active, "expires_at": access.expires_at},
         "session_expires_at": viewer.session_expires_at,
+        "capabilities": capabilities_for(viewer.role),
     }
 
 

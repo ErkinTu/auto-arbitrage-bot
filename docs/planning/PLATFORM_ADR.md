@@ -84,7 +84,9 @@ analytics-front/
 | `subscriber` | активный доступ, **как у пушей бота**: группа / оплата / триал | + графики и аналитика: `market/*`, `estimate`, `price-trend`, `dashboard/*`, история цены в карточке |
 | `admin` | `bot_users.is_superuser` | всё + `admin/*` (пользователи, платежи, парсеры) |
 
-- Гейт — на бэкенде, на роутере (`api/roles.py::require_subscriber`), не на
+- Что открыто какой роли — матрица `services/access_matrix.py` (задача 94, `docs/api/ACCESS_MATRIX.md`);
+  `/auth/me` отдаёт её фронту полем `capabilities`.
+- Гейт — на бэкенде, на роутере (`api/roles.py::require_capability`), не на
   фронте: спрятанная кнопка не защищает данные. 401 = не вошёл, 403 = мало роли.
 - Роль не хранится в сессии, считается на каждом запросе (`site_auth.role_of`):
   истекла подписка или снят флаг — действует сразу.

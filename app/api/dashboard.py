@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.core.cache import cached_call
-from app.api.roles import require_subscriber
+from app.api.roles import require_capability
 from app.db.session import get_session
 from app.schemas import BrandStat, DashboardSummary, MarketOverview, TopModel
 from app.services.dashboard import get_brand_stats, get_dashboard_summary
@@ -11,7 +11,7 @@ from app.services.market_overview import market_overview, top_models
 # Графики и аналитика — подписчикам (роли сайта, PLATFORM_ADR.md). Гейт на
 # роутере: новую ручку здесь нельзя завести открытой.
 router = APIRouter(
-    prefix="/api/v1/dashboard", tags=["dashboard"], dependencies=[Depends(require_subscriber)]
+    prefix="/api/v1/dashboard", tags=["dashboard"], dependencies=[Depends(require_capability("analytics"))]
 )
 
 

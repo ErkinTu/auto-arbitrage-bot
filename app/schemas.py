@@ -669,11 +669,23 @@ class SiteDevice(BaseModel):
     current: bool
 
 
+class SiteCapability(BaseModel):
+    """Строка матрицы доступа для текущей роли (`services/access_matrix.py`)."""
+
+    allowed: bool
+    # Какая роль откроет: фронт показывает «Войти» (user) или «Оформить подписку» (subscriber).
+    need: Literal["user", "subscriber", "admin"] | None
+    # Лимит для роли; None — без ограничения. period: day — в сутки, total — всего.
+    limit: int | None
+    period: Literal["day", "total"] | None
+
+
 class SiteMe(BaseModel):
     role: Literal["guest", "user", "subscriber", "admin"]
     user: SiteUser | None
     access: SiteAccess | None
     session_expires_at: datetime | None = None
+    capabilities: dict[str, SiteCapability] = {}
 
 
 class TgLoginStart(BaseModel):

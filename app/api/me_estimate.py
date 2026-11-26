@@ -14,20 +14,21 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from app.api.roles import require_subscriber
+from app.api.roles import require_capability
 from app.core.cache import cached_call
 from app.db.session import get_session
 from app.schemas import EstimateLevels
 from app.services.estimate_levels import estimate_levels
 from app.services.fuel import FuelGroup
-from app.services.site_auth import Viewer, role_at_least
+from app.services.access_matrix import can
+from app.services.site_auth import Viewer
 
-router = APIRouter(prefix="/api/v1/me", tags=["me"], dependencies=[Depends(require_subscriber)])
+router = APIRouter(prefix="/api/v1/me", tags=["me"], dependencies=[Depends(require_capability("estimate.levels"))])
 
 
 @router.get("/estimate-levels", response_model=EstimateLevels)
 def get_estimate_levels(
-    viewer: Annotated[Viewer, Depends(require_subscriber)],
+    viewer: Annotated[Viewer, Depends(require_capability("estimate.levels"))],
     brand_id: int = Query(ge=1),
     model_id: int = Query(ge=1),
     year: int = Query(ge=1900, le=2100),
@@ -45,5 +46,5 @@ def get_estimate_levels(
         mileage_km=mileage_km,
         fuel=fuel,
     )
-    top = 3 if role_at_least(viewer.role, "admin") else 2
+    top = 3 if can(viewer.role, "estimate.levels_removed") else 2
     return {"levels": [level for level in levels if level["level"] <= top]}

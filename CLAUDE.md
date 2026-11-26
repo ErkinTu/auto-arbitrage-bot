@@ -54,6 +54,9 @@ httpx, pydantic-settings. Зависимости через **uv**. Линт/т�
   пушей: группа, оплата, триал — графики и аналитика) / admin (`is_superuser`).
   Гейт — `api/roles.py` на роутере; роль считается на каждом запросе
   (`services/site_auth.py`), в сессии не хранится. `PLATFORM_ADR.md § Роли`.
+  **Матрица доступа** (задача 94, `feature/access-matrix`, 27.11.2026, на проде нет):
+  что открыто роли и лимиты — одна таблица `services/access_matrix.py`; гейт — `require_capability`,
+  фронту — `capabilities` в `/auth/me`. Новые гейты — только через неё. `docs/api/ACCESS_MATRIX.md`.
 - **Время.** Контейнеры в UTC; всё расписание код считает сам по
   `SCHEDULER_TIMEZONE` (`Asia/Bishkek`). Контейнерный TZ не трогать.
 - **Расписание встроено в сервисы**, cron не нужен (кроме бэкапов).

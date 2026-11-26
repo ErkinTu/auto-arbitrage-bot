@@ -94,8 +94,11 @@ def test_unverified_member_default_is_not_subscriber() -> None:
 
 def test_guest_me(env) -> None:
     client, _ = env
-    assert client.get("/api/v1/auth/me").json() == {
-        "role": "guest", "user": None, "access": None, "session_expires_at": None,
+    body = client.get("/api/v1/auth/me").json()
+    caps = body.pop("capabilities")
+    assert body == {"role": "guest", "user": None, "access": None, "session_expires_at": None}
+    assert caps["feed"]["allowed"] and caps["analytics"] == {
+        "allowed": False, "need": "subscriber", "limit": None, "period": None,
     }
 
 

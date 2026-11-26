@@ -23,7 +23,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from sqlalchemy.orm import Session
 
 from app.api.auth import _same_origin
-from app.api.roles import require_subscriber, require_user
+from app.api.roles import require_capability
 from app.bot import db as bot_db
 from app.bot.messages import format_filter_line
 from app.core.cache import cached_call
@@ -35,10 +35,16 @@ from app.schemas import PushFilter, PushFilterIn, PushFilterPreview, PushFilters
 from app.services import push_filters as pf
 from app.services.filter_brands import MAX_FILTER_BRANDS
 from app.services.regions import REGION_CHOICES
-from app.services.site_auth import Viewer, role_at_least
+from app.services.access_matrix import can, limit_of
+from app.services.site_auth import Viewer
 from app.services.telegram import send_message
 
 logger = logging.getLogger(__name__)
+# Гейты по матрице доступа (services/access_matrix.py) — те же правила видит фронт в /auth/me.
+_can_view = require_capability("push_filters.view")
+_can_edit = require_capability("push_filters.edit")
+_can_preview = require_capability("push_filters.preview")
+
 router = APIRouter(prefix="/api/v1/me/filters", tags=["push-filters"])
 
 PREVIEW_CACHE_SECONDS = 300
@@ -182,12 +188,12 @@ def _notify_bot(telegram_id: int, summary: str, *, edited: bool) -> None:
 
 
 def _user(viewer: Viewer) -> BotUser:
-    assert viewer.user is not None  # гарантирует require_user / require_subscriber
+    assert viewer.user is not None  # гарантирует гейт по матрице (гостю 401)
     return viewer.user
 
 
 @router.get("", response_model=PushFilters)
-def list_filters(viewer: Annotated[Viewer, Depends(require_user)]) -> dict:
+def list_filters(viewer: Annotated[Viewer, Depends(_can_view)]) -> dict:
     """Фильтры уведомлений + лимит и справочники для редактора."""
     telegram_id = _user(viewer).telegram_id
     items = bot_db.list_filters(telegram_id)
@@ -196,7 +202,7 @@ def list_filters(viewer: Annotated[Viewer, Depends(require_user)]) -> dict:
         "items": [_serialize(item, telegram_id) for item in items],
         "used": quota.used,
         "limit": quota.limit,
-        "can_edit": role_at_least(viewer.role, "subscriber"),
+        "can_edit": can(viewer.role, "push_filters.edit"),
         "max_brands": MAX_FILTER_BRANDS,
         "brands": [{"id": b.id, "name": b.name} for b in bot_db.list_brands()],
         "market_percents": list(pf.MARKET_PERCENTS),
@@ -209,7 +215,7 @@ def create_filter(
     payload: PushFilterIn,
     request: Request,
     background: BackgroundTasks,
-    viewer: Annotated[Viewer, Depends(require_subscriber)],
+    viewer: Annotated[Viewer, Depends(_can_edit)],
     session: Session = Depends(get_session),
 ) -> dict:
     _same_origin(request)
@@ -234,7 +240,7 @@ def update_filter(
     payload: PushFilterUpdate,
     request: Request,
     background: BackgroundTasks,
-    viewer: Annotated[Viewer, Depends(require_subscriber)],
+    viewer: Annotated[Viewer, Depends(_can_edit)],
     session: Session = Depends(get_session),
 ) -> dict:
     _same_origin(request)
@@ -261,7 +267,7 @@ def update_filter(
 def delete_filter(
     filter_id: int,
     request: Request,
-    viewer: Annotated[Viewer, Depends(require_user)],
+    viewer: Annotated[Viewer, Depends(_can_view)],
 ) -> None:
     """Удалить можно и без доступа: это своя настройка (освободить слот)."""
     _same_origin(request)
@@ -278,7 +284,7 @@ def _preview(session: Session, *, spec: pf.PushFilterSpec, user_id: int) -> dict
 @router.post("/preview", response_model=PushFilterPreview)
 def preview_filter(
     payload: PushFilterIn,
-    viewer: Annotated[Viewer, Depends(require_user)],
+    viewer: Annotated[Viewer, Depends(_can_preview)],
     session: Session = Depends(get_session),
 ) -> dict:
     """«За 7 дней прислал бы N авто» — по черновику, до сохранения.
@@ -293,10 +299,10 @@ def preview_filter(
     """
     spec = _spec(session, payload)
     user = _user(viewer)
-    free = not role_at_least(viewer.role, "subscriber")
+    free = not can(viewer.role, "push_filters.preview_samples")
     left: int | None = None
     if free:
-        per_day = get_settings().site_filter_preview_free_per_day
+        per_day = limit_of(viewer.role, "push_filters.preview") or get_settings().site_filter_preview_free_per_day
         decision = limiter.hit(Policy("me.filters.preview_free", per_day / 1440, per_day), str(user.id))
         if not decision.allowed:
             exc = _problem(

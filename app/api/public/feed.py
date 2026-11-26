@@ -21,7 +21,8 @@ from app.schemas import PublicDescription, PublicFeedCount, PublicFeedFacets, Pu
 from app.services import public_ids
 from app.services.regions import REGION_LABELS
 from app.services.specs import SPEC_GROUPS, raw_values_for
-from app.services.site_auth import Viewer, role_at_least
+from app.services.access_matrix import can
+from app.services.site_auth import Viewer
 from app.services.public_feed import (
     CursorError,
     Deal,
@@ -276,7 +277,7 @@ def get_listing(
     except LookupError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     # Копия: объект из кэша общий для всех ролей — его не трогаем.
-    locked = not role_at_least(viewer.role, "subscriber")
+    locked = not can(viewer.role, "listing.price_history")
     return {**item, "price_history": [] if locked else item["price_history"], "price_history_locked": locked}
 
 
