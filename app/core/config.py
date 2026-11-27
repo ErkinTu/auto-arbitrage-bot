@@ -415,6 +415,12 @@ class Settings(BaseSettings):
     referral_max_bonuses: int = 1
 
     scheduler_timezone: str = "Asia/Bishkek"
+    # Сигнал «парсер молчит» (задача 44, `services/parser_alert.py`): нет новых
+    # объявлений от источника столько минут внутри окна бота → сообщение в рабочий
+    # чат (`ops_alert_chat_id`, вида -100…; пусто — админам is_superuser в личку).
+    # 0 — выключено.
+    parser_alert_silence_minutes: int = 60
+    ops_alert_chat_id: str = ""
     bot_active_start_hour: int = 8  # fresh-циклы бота только в окне [start, end)
     bot_active_end_hour: int = 24  # 24 = до полуночи
     # Ежедневное напоминание «вы на паузе, включить?» — не раньше этого часа
