@@ -1141,6 +1141,19 @@ def format_digest_legacy(brand_name: str, notes: list[PendingNotification]) -> s
     return "\n".join(lines)
 
 
+def price_range_label(price_min_usd: float | None, price_max_usd: float | None) -> str | None:
+    """«$5 000-15 000» / «от $5 000» / «до $15 000»; None — цена любая."""
+    low = f"{_fmt_int(round(price_min_usd))}" if price_min_usd is not None else None
+    high = f"{_fmt_int(round(price_max_usd))}" if price_max_usd is not None else None
+    if low and high:
+        return f"${low}-{high}"
+    if low:
+        return f"от ${low}"
+    if high:
+        return f"до ${high}"
+    return None
+
+
 def format_filter_line(
     *,
     brand_name: str | None,
@@ -1157,6 +1170,7 @@ def format_filter_line(
     max_age_years: int | None = None,
     fuel_groups: str | None = None,
     brand_names: tuple[str, ...] | list[str] = (),
+    price_min_usd: float | None = None,
 ) -> str:
     if brand_name is not None:
         parts = [f"{brand_name} {model_name}" if model_name else f"{brand_name} (все модели)"]
@@ -1174,8 +1188,8 @@ def format_filter_line(
         parts.append(fuel_groups_label(fuel_groups).lower())
     if mileage_max_km is not None:
         parts.append(f"до {_fmt_int(mileage_max_km)} км")
-    if price_max_usd is not None:
-        parts.append(f"до ${_fmt_int(round(price_max_usd))}")
+    if price_line := price_range_label(price_min_usd, price_max_usd):
+        parts.append(price_line)
     if below_market_only:
         if below_market_percent is not None:
             parts.append(f"ниже рынка на {below_market_percent}%+")

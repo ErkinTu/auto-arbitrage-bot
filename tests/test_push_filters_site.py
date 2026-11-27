@@ -171,6 +171,8 @@ def test_single_brand_with_model_and_model_rules(env) -> None:
         ({"year_from": 2015, "max_age_years": 5}, "max_age_years"),
         ({"year_from": 1900}, "year_from"),
         ({"price_max_usd": 0}, "price_max_usd"),
+        ({"price_min_usd": 0}, "price_min_usd"),
+        ({"price_min_usd": 5000, "price_max_usd": 5000}, "price_min_usd"),
         ({"mileage_max_km": 9_000_000}, "mileage_max_km"),
         ({"below_market_percent": 7}, "below_market_percent"),
         ({"region": "mars"}, "region"),
@@ -413,3 +415,33 @@ def test_preview_without_below_market_and_blocklist(env) -> None:
     response_cache.clear()
     result = client.post("/api/v1/me/filters/preview", json={}).json()
     assert result["total"] == 1 and result["without_market"] == 1
+
+
+def test_price_range_from_site_seen_in_bot_and_preview(env) -> None:
+    """Цена «от — до» (задача 95): сохраняется, перевёрнутая граница меняется местами,
+    бот показывает ту же строку, предпросмотр отсекает дешевле «от»."""
+    client = _login(env, 31)
+    _, Factory, _ = env
+    ids = _ids(Factory)
+    response = client.post(
+        "/api/v1/me/filters",
+        json={"brand_ids": [ids["Toyota"]], "price_min_usd": 15000, "price_max_usd": 5000},
+    )
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert (body["price_min_usd"], body["price_max_usd"]) == (5000, 15000)
+    assert "$5 000-15 000" in body["summary"]
+    (in_bot,) = botdb.list_filters(31)
+    assert (in_bot.price_min_usd, in_bot.price_max_usd) == (5000.0, 15000.0)
+
+    now = _now()
+    _listing(Factory, "cheap", price=3_000, observed=now - timedelta(hours=1))
+    ok = _listing(Factory, "ok", price=8_000, observed=now - timedelta(hours=1))
+    with Factory() as s:
+        spec = pf.validate_spec(
+            s, brand_ids=[ids["Toyota"]], model_id=None, year_from=None, year_to=None, max_age_years=None,
+            mileage_max_km=None, price_max_usd=None, price_min_usd=5000, below_market_percent=None,
+            region=None, fuel_groups=[],
+        )
+        result = pf.preview(s, spec, now=now)
+    assert [item["id"] for item in result["samples"]] == [ok]

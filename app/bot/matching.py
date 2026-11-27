@@ -339,6 +339,10 @@ def filter_matches(
         listing.current_price_usd is None or listing.current_price_usd > user_filter.price_max_usd
     ):
         return False
+    if user_filter.price_min_usd is not None and (
+        listing.current_price_usd is None or listing.current_price_usd < user_filter.price_min_usd
+    ):
+        return False
     # skip_foreign отсекает только заведомо зарубежные: у местных цена уже "на руках",
     # у зарубежных — без растаможки и доставки. Неизвестный город считаем местным.
     # (Legacy-поле старых фильтров; новые задают регион ниже, а skip_foreign=False.)
@@ -372,6 +376,7 @@ def _match_signature(user_filter: UserFilter) -> tuple:
         user_filter.year_to,
         user_filter.mileage_max_km,
         user_filter.price_max_usd,
+        user_filter.price_min_usd,
         user_filter.skip_foreign,
         user_filter.region,
         user_filter.brand_group,

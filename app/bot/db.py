@@ -174,6 +174,7 @@ class FilterDTO:
     skip_foreign: bool
     region: str | None
     brand_group: str | None = None
+    price_min_usd: float | None = None
     max_age_years: int | None = None
     fuel_groups: str | None = None  # 'hybrid,electric'; None = все типы
     # id — для панели редактирования (предзаполнить выбор марки/модели).
@@ -731,6 +732,7 @@ def _filter_signature(user_filter: UserFilter) -> tuple:
         user_filter.max_age_years,
         user_filter.fuel_groups,
         user_filter.brand_ids,
+        float(user_filter.price_min_usd) if user_filter.price_min_usd is not None else None,
     )
 
 
@@ -754,6 +756,9 @@ def _filter_dto(session, user_filter: UserFilter) -> FilterDTO:
         mileage_max_km=user_filter.mileage_max_km,
         price_max_usd=float(user_filter.price_max_usd)
         if user_filter.price_max_usd is not None
+        else None,
+        price_min_usd=float(user_filter.price_min_usd)
+        if user_filter.price_min_usd is not None
         else None,
         below_market_only=user_filter.below_market_only,
         below_market_percent=user_filter.below_market_percent,
@@ -837,6 +842,7 @@ def create_filter(
     max_age_years: int | None = None,
     fuel_groups: str | None = None,
     brand_ids: str | None = None,
+    price_min_usd: float | None = None,
 ) -> FilterDTO:
     with SessionLocal() as session:
         user = session.scalar(select(BotUser).where(BotUser.telegram_id == telegram_id))
@@ -864,6 +870,7 @@ def create_filter(
                 max_age_years,
                 fuel_groups,
                 brand_ids,
+                float(price_min_usd) if price_min_usd is not None else None,
             ),
         )
         user_filter = UserFilter(
@@ -882,6 +889,7 @@ def create_filter(
             max_age_years=max_age_years,
             fuel_groups=fuel_groups,
             brand_ids=brand_ids,
+            price_min_usd=Decimal(str(price_min_usd)) if price_min_usd is not None else None,
         )
         session.add(user_filter)
         session.commit()
@@ -930,6 +938,7 @@ def update_filter(
     max_age_years: int | None = None,
     fuel_groups: str | None = None,
     brand_ids: str | None = None,
+    price_min_usd: float | None = None,
     expected_updated_at: datetime | None = None,
 ) -> FilterDTO:
     """Правка готового фильтра (панель, /edit_filter) — UPDATE той же строки.
@@ -976,6 +985,7 @@ def update_filter(
                 max_age_years,
                 fuel_groups,
                 brand_ids,
+                float(price_min_usd) if price_min_usd is not None else None,
             ),
             exclude_id=user_filter.id,
         )
@@ -993,6 +1003,9 @@ def update_filter(
         user_filter.max_age_years = max_age_years
         user_filter.fuel_groups = fuel_groups
         user_filter.brand_ids = brand_ids
+        user_filter.price_min_usd = (
+            Decimal(str(price_min_usd)) if price_min_usd is not None else None
+        )
         session.commit()
         return _filter_dto(session, user_filter)
 

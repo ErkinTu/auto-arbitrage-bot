@@ -581,6 +581,8 @@ class UserFilter(Base, TimestampMixin):
     year_to: Mapped[int | None] = mapped_column(Integer)
     mileage_max_km: Mapped[int | None] = mapped_column(Integer)
     price_max_usd: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    # Цена «от» (задача 95, просьба владельца 23.11.2026: не видеть машины за $1000).
+    price_min_usd: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
     below_market_only: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     # Порог «ниже рынка» в процентах (5/10/15/20); NULL = глобальный BOT_BELOW_AVG_FACTOR.
     below_market_percent: Mapped[int | None] = mapped_column(Integer)

@@ -262,7 +262,7 @@ def _dto(**overrides) -> FilterDTO:
 
 
 def test_draft_round_trip_keeps_every_field() -> None:
-    item = _dto(fuel_groups="hybrid,electric")
+    item = _dto(fuel_groups="hybrid,electric", price_min_usd=3000.0)
     fields = fp.filter_fields(fp.draft_from_filter(item))
     assert fields == {
         "brand_id": 1,
@@ -272,6 +272,7 @@ def test_draft_round_trip_keeps_every_field() -> None:
         "year_to": None,
         "mileage_max_km": 150000,
         "price_max_usd": 15000.0,
+        "price_min_usd": 3000.0,
         "below_market_only": True,
         "below_market_percent": 10,
         "skip_foreign": False,
@@ -664,3 +665,45 @@ def test_saved_filter_opens_with_every_step_done() -> None:
     draft = fp.draft_from_filter(_dto(brand_id=None, brand_name=None, car_model_id=None, model_name=None, region=LOCAL))
     marks = _marks(fp.render_text(draft, fp.STEP_PRICE, editing=True))
     assert all(marks[n] == "✅" for n in fp.STEPS if n != fp.STEP_PRICE)
+
+
+
+# --- цена «от — до» (задача 95) ----------------------------------------------------------
+
+
+def test_price_range_text_input() -> None:
+    cases = {
+        "5000-15000": (5000.0, 15000.0),
+        "5к-15к": (5000.0, 15000.0),
+        "от 5000 до 15000": (5000.0, 15000.0),
+        "15000-5000": (5000.0, 15000.0),
+        "от 3к": (3000.0, None),
+        "5к+": (5000.0, None),
+        "до 15к": (None, 15000.0),
+        "15000": (None, 15000.0),  # просто число — «до», как раньше
+    }
+    for text, (low, high) in cases.items():
+        draft, error = fp.apply_text(fp.new_draft(), fp.STEP_PRICE, text)
+        assert error is None, text
+        assert (draft["price_min_usd"], draft["price_max_usd"]) == (low, high), text
+    for bad in ("abc", "0", "5000-5000"):
+        _, error = fp.apply_text(fp.new_draft(), fp.STEP_PRICE, bad)
+        assert error is not None, bad
+
+
+def test_price_buttons_from_and_to() -> None:
+    draft, advance = fp.apply_choice(fp.new_draft(), "pmin", "3000")
+    # «от» оставляет на шаге (следом выбирают «до»), «до» ведёт дальше, как раньше.
+    assert not advance and draft["price_min_usd"] == 3000.0
+    assert fp.is_done(draft, fp.STEP_PRICE)
+    draft, advance = fp.apply_choice(draft, "price", "15000")
+    assert advance and (draft["price_min_usd"], draft["price_max_usd"]) == (3000.0, 15000.0)
+    assert fp.step_value(draft, fp.STEP_PRICE) == "$3 000-15 000"
+    # «от» выше «до» — «до» сбрасывается, а не получается пустой диапазон.
+    draft, _ = fp.apply_choice(draft, "pmin", "20000")
+    assert (draft["price_min_usd"], draft["price_max_usd"]) == (20000.0, None)
+    # Повторное нажатие снимает границу; «Любая» — обе.
+    draft, _ = fp.apply_choice(draft, "pmin", "20000")
+    assert draft["price_min_usd"] is None
+    draft, _ = fp.apply_choice({**draft, "price_min_usd": 2000.0, "price_max_usd": 9000.0}, "price", "any")
+    assert (draft["price_min_usd"], draft["price_max_usd"]) == (None, None)

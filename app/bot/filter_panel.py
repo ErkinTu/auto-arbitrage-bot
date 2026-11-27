@@ -38,7 +38,7 @@ from aiogram.filters.callback_data import CallbackData
 from aiogram.types import InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from app.bot.messages import format_filter_line
+from app.bot.messages import format_filter_line, price_range_label
 from app.services.filter_brands import MAX_FILTER_BRANDS, brands_label, pack_brand_ids
 from app.services.filter_presets import BRAND_GROUPS, brand_group_label
 from app.services.fuel import (
@@ -95,6 +95,8 @@ YEAR_QUICK = (2010, 2015, 2018)
 AGE_QUICK = 5
 MILEAGE_QUICK = (100_000, 150_000, 200_000)
 PRICE_QUICK = (5_000, 10_000, 15_000, 20_000)
+# Цена «от» (задача 95): чтобы не приходили машины за $1000 — обычно старьё или ошибка цены.
+PRICE_FROM_QUICK = (2_000, 3_000, 5_000, 10_000)
 
 LINE = "━━━━━━━━━━━━━━━━"
 ALL_CARS_HINT = (
@@ -175,6 +177,7 @@ def draft_from_filter(item) -> dict:
         "max_age_years": item.max_age_years,
         "mileage_max_km": item.mileage_max_km,
         "price_max_usd": item.price_max_usd,
+        "price_min_usd": item.price_min_usd,
         "below_market_only": item.below_market_only,
         "below_market_percent": item.below_market_percent,
         "region": item.region,
@@ -198,6 +201,7 @@ def filter_fields(draft: dict) -> dict:
         "year_to": draft.get("year_to"),
         "mileage_max_km": draft.get("mileage_max_km"),
         "price_max_usd": draft.get("price_max_usd"),
+        "price_min_usd": draft.get("price_min_usd"),
         "below_market_only": below,
         "below_market_percent": draft.get("below_market_percent") if below else None,
         "skip_foreign": bool(draft.get("skip_foreign")),
@@ -218,6 +222,7 @@ def summary(draft: dict) -> str:
         year_to=fields["year_to"],
         mileage_max_km=fields["mileage_max_km"],
         price_max_usd=fields["price_max_usd"],
+        price_min_usd=fields["price_min_usd"],
         below_market_only=fields["below_market_only"],
         below_market_percent=fields["below_market_percent"],
         skip_foreign=fields["skip_foreign"],
@@ -265,8 +270,7 @@ def step_value(draft: dict, step: int) -> str | None:
         value = draft.get("mileage_max_km")
         return f"до {_fmt(value)} км" if value else None
     if step == STEP_PRICE:
-        value = draft.get("price_max_usd")
-        return f"до ${_fmt(value)}" if value else None
+        return price_range_label(draft.get("price_min_usd"), draft.get("price_max_usd"))
     if step == STEP_MARKET:
         if not draft.get("below_market_only"):
             return None
@@ -301,7 +305,10 @@ _PROMPTS = {
     STEP_MODEL: "Модель выбранной марки.",
     STEP_YEARS: "Годы выпуска. Пример: <code>2015-2022</code>, <code>от 2018</code> или <code>до 2012</code>.",
     STEP_MILEAGE: "Максимальный пробег, км. Пример: <code>150000</code> или <code>150к</code>.",
-    STEP_PRICE: "Максимальная цена, $. Пример: <code>15000</code> или <code>15к</code>.",
+    STEP_PRICE: (
+        "Цена, $: «от» и «до». Пример: <code>5000-15000</code>, <code>от 3к</code>, "
+        "<code>до 15к</code>."
+    ),
     STEP_MARKET: "Присылать только авто дешевле средней цены по рынку?",
     STEP_REGION: "Откуда показывать авто. ⚠️ У зарубежных цена обычно без растаможки.",
     STEP_FUEL: (
@@ -414,11 +421,14 @@ def render_keyboard(
         _button(builder, "✍️ Ввести свой", "input", step)
         sizes.extend([3, 2])
     elif step == STEP_PRICE:
+        for value in PRICE_FROM_QUICK:
+            _button(builder, _chosen(f"от ${value // 1000}k", draft.get("price_min_usd") == value), "pmin", value)
         for value in PRICE_QUICK:
-            _button(builder, _chosen(f"${value // 1000}k", draft.get("price_max_usd") == value), "price", value)
-        _button(builder, _chosen("Любая", not draft.get("price_max_usd")), "price", "any")
+            _button(builder, _chosen(f"до ${value // 1000}k", draft.get("price_max_usd") == value), "price", value)
+        none_chosen = not draft.get("price_max_usd") and not draft.get("price_min_usd")
+        _button(builder, _chosen("Любая", none_chosen), "price", "any")
         _button(builder, "✍️ Ввести свою", "input", step)
-        sizes.extend([4, 2])
+        sizes.extend([4, 4, 2])
     elif step == STEP_MARKET:
         below = bool(draft.get("below_market_only"))
         for percent in MARKET_PERCENTS:
@@ -476,12 +486,14 @@ _ACTION_STEPS = {
     "years": STEP_YEARS,
     "mileage": STEP_MILEAGE,
     "price": STEP_PRICE,
+    "pmin": STEP_PRICE,
     "market": STEP_MARKET,
     "region": STEP_REGION,
     "fuel": STEP_FUEL,
 }
-# Выбор нескольких вариантов: нажатие не уводит со шага.
-_STAY_ACTIONS = frozenset({"fuel", "group"})
+# Выбор нескольких вариантов: нажатие не уводит со шага. Цена «от» — тоже:
+# следом обычно выбирают «до» (задача 95).
+_STAY_ACTIONS = frozenset({"fuel", "group", "pmin"})
 FUEL_ALL = "all"
 
 
@@ -565,12 +577,26 @@ def _apply_choice(draft: dict, action: str, value: str, brands=()) -> tuple[dict
         else:
             return draft, False
         return draft, True
-    if action in ("mileage", "price"):
-        key = "mileage_max_km" if action == "mileage" else "price_max_usd"
+    if action == "price" and value == "any":
+        draft.update(price_min_usd=None, price_max_usd=None)
+        return draft, True
+    if action in ("price", "pmin"):
+        # Повторное нажатие на выбранную границу снимает её; граница, вставшая
+        # «поперёк» другой (от $10k при до $5k), сбрасывает другую.
+        if not value.isdigit():
+            return draft, False
+        key, other = ("price_max_usd", "price_min_usd") if action == "price" else ("price_min_usd", "price_max_usd")
+        amount = float(value)
+        draft[key] = None if draft.get(key) == amount else amount
+        low, high = draft.get("price_min_usd"), draft.get("price_max_usd")
+        if low is not None and high is not None and low >= high:
+            draft[other] = None
+        return draft, True
+    if action == "mileage":
         if value == "any":
-            draft[key] = None
+            draft["mileage_max_km"] = None
         elif value.isdigit():
-            draft[key] = int(value) if action == "mileage" else float(value)
+            draft["mileage_max_km"] = int(value)
         else:
             return draft, False
         return draft, True
@@ -653,6 +679,38 @@ def parse_amount(text: str, maximum: int) -> int | None:
     return value if 0 < value <= maximum else None
 
 
+_PRICE_RANGE_RE = re.compile(r"^\s*(?:от\s*)?(.+?)\s*(?:[-–—]|до)\s*(.+?)\s*$", re.I)
+_PRICE_FROM_RE = re.compile(r"^\s*(?:от|с|>=?)\s*(.+?)\s*$|^\s*(.+?)\s*\+\s*$", re.I)
+
+
+def parse_price_range(text: str) -> dict | None:
+    """Цена из текста: «5000-15000», «5к-15к», «от 5000 до 15000», «от 3к», «5к+»,
+    «до 15к», «15000» (= до, как было раньше). Границы в обратном порядке меняем
+    местами. None — не разобрали или вне границ."""
+    text = (text or "").strip()
+    low = high = None
+    if (match := _PRICE_RANGE_RE.match(text)) and not re.match(r"^\s*до\b", text, re.I):
+        low = parse_amount(match.group(1), MAX_PRICE_USD)
+        high = parse_amount(match.group(2), MAX_PRICE_USD)
+        if low is None or high is None:
+            return None
+        low, high = sorted((low, high))
+        if low == high:
+            return None
+    elif match := _PRICE_FROM_RE.match(text):
+        low = parse_amount(match.group(1) or match.group(2), MAX_PRICE_USD)
+        if low is None:
+            return None
+    else:
+        high = parse_amount(text, MAX_PRICE_USD)
+        if high is None:
+            return None
+    return {
+        "price_min_usd": float(low) if low is not None else None,
+        "price_max_usd": float(high) if high is not None else None,
+    }
+
+
 def apply_text(draft: dict, step: int, text: str) -> tuple[dict, str | None]:
     """Ручной ввод для шага. Возвращает (черновик, ошибка для показа или None)."""
     draft = dict(draft)
@@ -669,9 +727,9 @@ def apply_text(draft: dict, step: int, text: str) -> tuple[dict, str | None]:
         draft["mileage_max_km"] = value
         return mark_done(draft, step), None
     if step == STEP_PRICE:
-        value = parse_amount(text, MAX_PRICE_USD)
-        if value is None:
-            return draft, "Не понял цену. Пример: 15000 или 15к."
-        draft["price_max_usd"] = float(value)
+        prices = parse_price_range(text)
+        if prices is None:
+            return draft, "Не понял цену. Пример: 5000-15000, от 3к, до 15к."
+        draft.update(prices)
         return mark_done(draft, step), None
     return draft, "На этом шаге выберите вариант кнопкой."

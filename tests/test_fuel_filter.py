@@ -308,3 +308,25 @@ def test_known_lalafo_listing_gets_group_from_stored_fuel_type() -> None:
     run_sync(session, _FeedParser([item], {}), source, target, mode="fresh")  # та же цена
     session.refresh(listing)
     assert listing.fuel_group == PETROL_GAS
+
+
+def test_price_from_is_saved_and_part_of_duplicate_check(sessions) -> None:  # noqa: F811
+    """Цена «от» (задача 95) хранится и различает фильтры при проверке дублей."""
+    with sessions() as s:
+        _seed(s)
+        s.commit()
+    first = botdb.create_filter(1, **_fields(price_max_usd=15000.0, price_min_usd=5000.0))
+    assert (first.price_min_usd, first.price_max_usd) == (5000.0, 15000.0)
+    with pytest.raises(botdb.DuplicateFilterError):
+        botdb.create_filter(1, **_fields(price_max_usd=15000.0, price_min_usd=5000.0))
+    other = botdb.create_filter(1, **_fields(price_max_usd=15000.0))  # без «от» — другой
+    edited = botdb.update_filter(1, other.id, **_fields(price_max_usd=15000.0, price_min_usd=3000.0))
+    assert botdb.get_filter(1, edited.id).price_min_usd == 3000.0
+
+
+def test_filter_line_price_range() -> None:
+    base = dict(brand_name=None, model_name=None, year_from=None, year_to=None,
+                mileage_max_km=None, below_market_only=False)
+    assert format_filter_line(**base, price_max_usd=15000.0, price_min_usd=5000.0) == "Все марки · $5 000-15 000"
+    assert format_filter_line(**base, price_max_usd=None, price_min_usd=5000.0) == "Все марки · от $5 000"
+    assert format_filter_line(**base, price_max_usd=15000.0) == "Все марки · до $15 000"

@@ -1048,3 +1048,17 @@ def test_price_rise_is_not_a_candidate() -> None:
     session.commit()
     ids = {item.id for item in find_new_listings(session, since)}
     assert dropped.id in ids and risen.id not in ids
+
+
+def test_price_from_filter_cuts_cheap_cars() -> None:
+    """Цена «от» (задача 95): дешевле границы и без цены — не матч."""
+    session = _session()
+    user_filter = _add_user_with_filter(
+        session, price_min_usd=Decimal("5000"), price_max_usd=Decimal("15000")
+    )
+    cheap = _add_listing(session, external_id="cheap", price_usd=Decimal("3000"))
+    fits = _add_listing(session, external_id="fits", price_usd=Decimal("8000"))
+    dear = _add_listing(session, external_id="dear", price_usd=Decimal("20000"))
+    assert not filter_matches(cheap, user_filter)
+    assert filter_matches(fits, user_filter)
+    assert not filter_matches(dear, user_filter)

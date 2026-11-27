@@ -727,6 +727,7 @@ def _filter_summary(item: db.FilterDTO) -> str:
         year_to=item.year_to,
         mileage_max_km=item.mileage_max_km,
         price_max_usd=item.price_max_usd,
+        price_min_usd=item.price_min_usd,
         below_market_only=item.below_market_only,
         below_market_percent=item.below_market_percent,
         skip_foreign=item.skip_foreign,
