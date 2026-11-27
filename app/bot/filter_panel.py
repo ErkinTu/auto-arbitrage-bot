@@ -87,10 +87,13 @@ STEP_TITLES = {
     STEP_FUEL: "Топливо",
 }
 # Шаги, где принимается ввод текстом.
-TEXT_STEPS = (STEP_YEARS, STEP_MILEAGE, STEP_PRICE)
+TEXT_STEPS = (STEP_YEARS, STEP_MILEAGE, STEP_PRICE, STEP_MARKET)
 
 MODELS_PER_PAGE = 30  # у Toyota 111 моделей, а в сообщении не больше ~100 кнопок
 MARKET_PERCENTS = (5, 10, 20)
+# Выгода в $ к «ниже рынка» (задача 95): −20 % от $1500 — всего $300.
+DEAL_USD_QUICK = (500, 1_000, 2_000)
+MAX_DEAL_USD = 100_000
 YEAR_QUICK = (2010, 2015, 2018)
 AGE_QUICK = 5
 MILEAGE_QUICK = (100_000, 150_000, 200_000)
@@ -180,6 +183,7 @@ def draft_from_filter(item) -> dict:
         "price_min_usd": item.price_min_usd,
         "below_market_only": item.below_market_only,
         "below_market_percent": item.below_market_percent,
+        "below_market_min_usd": item.below_market_min_usd,
         "region": item.region,
         "skip_foreign": item.skip_foreign,
         "fuel_groups": item.fuel_groups,
@@ -204,6 +208,7 @@ def filter_fields(draft: dict) -> dict:
         "price_min_usd": draft.get("price_min_usd"),
         "below_market_only": below,
         "below_market_percent": draft.get("below_market_percent") if below else None,
+        "below_market_min_usd": draft.get("below_market_min_usd") if below else None,
         "skip_foreign": bool(draft.get("skip_foreign")),
         "region": draft.get("region"),
         "brand_group": None if ids else draft.get("brand_group"),
@@ -225,6 +230,7 @@ def summary(draft: dict) -> str:
         price_min_usd=fields["price_min_usd"],
         below_market_only=fields["below_market_only"],
         below_market_percent=fields["below_market_percent"],
+        below_market_min_usd=fields["below_market_min_usd"],
         skip_foreign=fields["skip_foreign"],
         region=fields["region"],
         brand_group=fields["brand_group"],
@@ -275,7 +281,10 @@ def step_value(draft: dict, step: int) -> str | None:
         if not draft.get("below_market_only"):
             return None
         percent = draft.get("below_market_percent")
-        return f"ниже на {percent}%+" if percent else "только ниже рынка"
+        text = f"ниже на {percent}%+" if percent else "только ниже рынка"
+        if draft.get("below_market_min_usd"):
+            text += f", выгода от ${_fmt(draft['below_market_min_usd'])}"
+        return text
     if step == STEP_REGION:
         region = draft.get("region")
         if region == LOCAL:
@@ -309,7 +318,10 @@ _PROMPTS = {
         "Цена, $: «от» и «до». Пример: <code>5000-15000</code>, <code>от 3к</code>, "
         "<code>до 15к</code>."
     ),
-    STEP_MARKET: "Присылать только авто дешевле средней цены по рынку?",
+    STEP_MARKET: (
+        "Присылать только авто дешевле средней цены по рынку? «Выгода от $» отсекает "
+        "дешёвые машины, где процент - это копейки. Можно ввести сумму: <code>700</code>."
+    ),
     STEP_REGION: "Откуда показывать авто. ⚠️ У зарубежных цена обычно без растаможки.",
     STEP_FUEL: (
         "Тип топлива - можно отметить несколько. Плагин-гибриды - в «Гибрид». "
@@ -433,8 +445,12 @@ def render_keyboard(
         below = bool(draft.get("below_market_only"))
         for percent in MARKET_PERCENTS:
             _button(builder, _chosen(f"ниже на {percent}%", below and draft.get("below_market_percent") == percent), "market", percent)
+        deal = draft.get("below_market_min_usd") if below else None
+        for amount in DEAL_USD_QUICK:
+            _button(builder, _chosen(f"выгода от ${_fmt(amount)}", deal == amount), "deal", amount)
         _button(builder, _chosen("Не важно", not below), "market", "off")
-        sizes.extend([3, 1])
+        _button(builder, "✍️ Ввести выгоду", "input", step)
+        sizes.extend([3, 3, 2])
     elif step == STEP_REGION:
         region = draft.get("region")
         _button(builder, _chosen("🌐 Все авто (вкл. зарубежные)", region is None), "region", ALL_CARS_CODE)
@@ -487,6 +503,7 @@ _ACTION_STEPS = {
     "mileage": STEP_MILEAGE,
     "price": STEP_PRICE,
     "pmin": STEP_PRICE,
+    "deal": STEP_MARKET,
     "market": STEP_MARKET,
     "region": STEP_REGION,
     "fuel": STEP_FUEL,
@@ -600,9 +617,20 @@ def _apply_choice(draft: dict, action: str, value: str, brands=()) -> tuple[dict
         else:
             return draft, False
         return draft, True
+    if action == "deal":
+        # Выгода — только к «ниже рынка»: без процента включаем самый мягкий.
+        if not value.isdigit():
+            return draft, False
+        amount = int(value)
+        if draft.get("below_market_only") and draft.get("below_market_min_usd") == amount:
+            draft["below_market_min_usd"] = None  # повторное нажатие снимает
+        else:
+            _enable_market(draft)
+            draft["below_market_min_usd"] = amount
+        return draft, True
     if action == "market":
         if value == "off":
-            draft.update(below_market_only=False, below_market_percent=None)
+            draft.update(below_market_only=False, below_market_percent=None, below_market_min_usd=None)
         elif value.isdigit():
             draft.update(below_market_only=True, below_market_percent=int(value))
         else:
@@ -711,6 +739,11 @@ def parse_price_range(text: str) -> dict | None:
     }
 
 
+def _enable_market(draft: dict) -> None:
+    if not draft.get("below_market_only") or not draft.get("below_market_percent"):
+        draft.update(below_market_only=True, below_market_percent=MARKET_PERCENTS[0])
+
+
 def apply_text(draft: dict, step: int, text: str) -> tuple[dict, str | None]:
     """Ручной ввод для шага. Возвращает (черновик, ошибка для показа или None)."""
     draft = dict(draft)
@@ -731,5 +764,12 @@ def apply_text(draft: dict, step: int, text: str) -> tuple[dict, str | None]:
         if prices is None:
             return draft, "Не понял цену. Пример: 5000-15000, от 3к, до 15к."
         draft.update(prices)
+        return mark_done(draft, step), None
+    if step == STEP_MARKET:
+        value = parse_amount(text, MAX_DEAL_USD)
+        if value is None:
+            return draft, "Не понял выгоду. Пример: 700 или 1к - в долларах."
+        _enable_market(draft)
+        draft["below_market_min_usd"] = value
         return mark_done(draft, step), None
     return draft, "На этом шаге выберите вариант кнопкой."

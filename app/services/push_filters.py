@@ -44,6 +44,7 @@ from app.services.regions import REGION_LABELS
 MIN_YEAR = 1950
 MAX_MILEAGE_KM = 1_500_000
 MAX_PRICE_USD = 5_000_000
+MAX_DEAL_USD = 100_000  # выгода к рынку в $ — разумный потолок ввода
 MAX_AGE_YEARS = 30
 # Пороги «ниже рынка»: кнопки бота (5/10/20) + 15 из пресетов. Другие проценты
 # бот отрисовал бы, но выбрать их в его панели нельзя — держим один набор.
@@ -73,6 +74,7 @@ class PushFilterSpec:
     price_max_usd: int | None = None
     price_min_usd: int | None = None  # цена «от» (задача 95)
     below_market_percent: int | None = None  # None — без «ниже рынка»
+    below_market_min_usd: int | None = None  # выгода в $ к «ниже рынка» (задача 95)
     region: str | None = None  # None — «Все авто»
     fuel_groups: tuple[str, ...] = field(default_factory=tuple)
 
@@ -91,6 +93,7 @@ class PushFilterSpec:
             "price_min_usd": float(self.price_min_usd) if self.price_min_usd is not None else None,
             "below_market_only": self.below_market_percent is not None,
             "below_market_percent": self.below_market_percent,
+            "below_market_min_usd": self.below_market_min_usd if self.below_market_percent is not None else None,
             "skip_foreign": False,
             "region": self.region,
             "brand_group": None,
@@ -134,6 +137,7 @@ def validate_spec(
     region: str | None,
     fuel_groups: list[str],
     price_min_usd: int | None = None,
+    below_market_min_usd: int | None = None,
 ) -> PushFilterSpec:
     """Ввод с сайта → `PushFilterSpec` или `SpecError` с понятным текстом."""
     brands = tuple(sorted(set(brand_ids)))
@@ -173,6 +177,11 @@ def validate_spec(
             price_min_usd, price_max_usd = price_max_usd, price_min_usd
     if below_market_percent is not None and below_market_percent not in MARKET_PERCENTS:
         raise SpecError("below_market_percent", "Порог «ниже рынка» — 5, 10, 15 или 20 %")
+    if below_market_min_usd is not None:
+        if below_market_percent is None:
+            raise SpecError("below_market_min_usd", "Выгода в $ — только вместе с «ниже рынка»")
+        if not 0 < below_market_min_usd <= MAX_DEAL_USD:
+            raise SpecError("below_market_min_usd", "Выгода — от $1 до $100 000")
     if region is not None and region not in REGION_LABELS:
         raise SpecError("region", "Неизвестный регион")
     unknown_fuel = set(fuel_groups) - set(FUEL_GROUPS)
@@ -191,6 +200,7 @@ def validate_spec(
         price_max_usd=price_max_usd,
         price_min_usd=price_min_usd,
         below_market_percent=below_market_percent,
+        below_market_min_usd=below_market_min_usd,
         region=region,
         fuel_groups=fuels,
     )

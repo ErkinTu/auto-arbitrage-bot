@@ -175,6 +175,7 @@ class FilterDTO:
     region: str | None
     brand_group: str | None = None
     price_min_usd: float | None = None
+    below_market_min_usd: int | None = None
     max_age_years: int | None = None
     fuel_groups: str | None = None  # 'hybrid,electric'; None = все типы
     # id — для панели редактирования (предзаполнить выбор марки/модели).
@@ -733,6 +734,7 @@ def _filter_signature(user_filter: UserFilter) -> tuple:
         user_filter.fuel_groups,
         user_filter.brand_ids,
         float(user_filter.price_min_usd) if user_filter.price_min_usd is not None else None,
+        user_filter.below_market_min_usd,
     )
 
 
@@ -760,6 +762,7 @@ def _filter_dto(session, user_filter: UserFilter) -> FilterDTO:
         price_min_usd=float(user_filter.price_min_usd)
         if user_filter.price_min_usd is not None
         else None,
+        below_market_min_usd=user_filter.below_market_min_usd,
         below_market_only=user_filter.below_market_only,
         below_market_percent=user_filter.below_market_percent,
         skip_foreign=user_filter.skip_foreign,
@@ -843,6 +846,7 @@ def create_filter(
     fuel_groups: str | None = None,
     brand_ids: str | None = None,
     price_min_usd: float | None = None,
+    below_market_min_usd: int | None = None,
 ) -> FilterDTO:
     with SessionLocal() as session:
         user = session.scalar(select(BotUser).where(BotUser.telegram_id == telegram_id))
@@ -871,6 +875,7 @@ def create_filter(
                 fuel_groups,
                 brand_ids,
                 float(price_min_usd) if price_min_usd is not None else None,
+                below_market_min_usd,
             ),
         )
         user_filter = UserFilter(
@@ -890,6 +895,7 @@ def create_filter(
             fuel_groups=fuel_groups,
             brand_ids=brand_ids,
             price_min_usd=Decimal(str(price_min_usd)) if price_min_usd is not None else None,
+            below_market_min_usd=below_market_min_usd,
         )
         session.add(user_filter)
         session.commit()
@@ -939,6 +945,7 @@ def update_filter(
     fuel_groups: str | None = None,
     brand_ids: str | None = None,
     price_min_usd: float | None = None,
+    below_market_min_usd: int | None = None,
     expected_updated_at: datetime | None = None,
 ) -> FilterDTO:
     """Правка готового фильтра (панель, /edit_filter) — UPDATE той же строки.
@@ -986,6 +993,7 @@ def update_filter(
                 fuel_groups,
                 brand_ids,
                 float(price_min_usd) if price_min_usd is not None else None,
+                below_market_min_usd,
             ),
             exclude_id=user_filter.id,
         )
@@ -1006,6 +1014,7 @@ def update_filter(
         user_filter.price_min_usd = (
             Decimal(str(price_min_usd)) if price_min_usd is not None else None
         )
+        user_filter.below_market_min_usd = below_market_min_usd
         session.commit()
         return _filter_dto(session, user_filter)
 

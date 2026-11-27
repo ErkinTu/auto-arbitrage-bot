@@ -1062,3 +1062,17 @@ def test_price_from_filter_cuts_cheap_cars() -> None:
     assert not filter_matches(cheap, user_filter)
     assert filter_matches(fits, user_filter)
     assert not filter_matches(dear, user_filter)
+
+
+
+def test_below_market_deal_in_usd() -> None:
+    """Выгода в $ (задача 95): −20 % у дешёвой машины — копейки, такая не проходит."""
+    from app.bot.matching import passes_below_market
+
+    cheap = Listing(current_price_usd=Decimal("1200"))  # рынок 1500: −20 %, $300
+    dear = Listing(current_price_usd=Decimal("12000"))  # рынок 15000: −20 %, $3000
+    only_percent = UserFilter(below_market_only=True, below_market_percent=10)
+    with_deal = UserFilter(below_market_only=True, below_market_percent=10, below_market_min_usd=1000)
+    assert passes_below_market(cheap, only_percent, 1500, factor=0.95)
+    assert not passes_below_market(cheap, with_deal, 1500, factor=0.95)
+    assert passes_below_market(dear, with_deal, 15000, factor=0.95)

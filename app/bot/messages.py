@@ -1171,6 +1171,7 @@ def format_filter_line(
     fuel_groups: str | None = None,
     brand_names: tuple[str, ...] | list[str] = (),
     price_min_usd: float | None = None,
+    below_market_min_usd: int | None = None,
 ) -> str:
     if brand_name is not None:
         parts = [f"{brand_name} {model_name}" if model_name else f"{brand_name} (все модели)"]
@@ -1195,6 +1196,8 @@ def format_filter_line(
             parts.append(f"ниже рынка на {below_market_percent}%+")
         else:
             parts.append("только ниже рынка")
+        if below_market_min_usd:
+            parts.append(f"выгода от ${_fmt_int(below_market_min_usd)}")
     if region is not None and region in REGION_LABELS:
         parts.append(f"регион: {REGION_LABELS[region]}")
     elif skip_foreign:

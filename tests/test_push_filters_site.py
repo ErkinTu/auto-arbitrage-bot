@@ -172,6 +172,8 @@ def test_single_brand_with_model_and_model_rules(env) -> None:
         ({"year_from": 1900}, "year_from"),
         ({"price_max_usd": 0}, "price_max_usd"),
         ({"price_min_usd": 0}, "price_min_usd"),
+        ({"below_market_min_usd": 500}, "below_market_min_usd"),
+        ({"below_market_percent": 10, "below_market_min_usd": 0}, "below_market_min_usd"),
         ({"price_min_usd": 5000, "price_max_usd": 5000}, "price_min_usd"),
         ({"mileage_max_km": 9_000_000}, "mileage_max_km"),
         ({"below_market_percent": 7}, "below_market_percent"),
@@ -445,3 +447,19 @@ def test_price_range_from_site_seen_in_bot_and_preview(env) -> None:
         )
         result = pf.preview(s, spec, now=now)
     assert [item["id"] for item in result["samples"]] == [ok]
+
+
+
+def test_deal_usd_from_site(env) -> None:
+    client = _login(env, 32)
+    ids = _ids(env[1])
+    response = client.post(
+        "/api/v1/me/filters",
+        json={"brand_ids": [ids["Toyota"]], "below_market_percent": 10, "below_market_min_usd": 1500},
+    )
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["below_market_min_usd"] == 1500
+    assert body["summary"].endswith("ниже рынка на 10%+ · выгода от $1 500")
+    (in_bot,) = botdb.list_filters(32)
+    assert in_bot.below_market_min_usd == 1500

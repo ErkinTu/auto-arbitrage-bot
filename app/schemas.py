@@ -720,6 +720,7 @@ class PushFilterIn(BaseModel):
     price_max_usd: int | None = None
     price_min_usd: int | None = None  # цена «от» (задача 95)
     below_market_percent: int | None = None
+    below_market_min_usd: int | None = None  # выгода в $, только вместе с below_market_percent
     region: str | None = Field(default=None, max_length=16)
     fuel_groups: list[FuelGroupCode] = Field(default_factory=list, max_length=5)
 
@@ -748,6 +749,7 @@ class PushFilter(BaseModel):
     price_max_usd: int | None
     price_min_usd: int | None = None
     below_market_percent: int | None
+    below_market_min_usd: int | None = None
     region: str | None
     fuel_groups: list[str]
     # «Ниже рынка» без порога и «без зарубежных» — старые фильтры бота; сайт их

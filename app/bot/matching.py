@@ -493,7 +493,11 @@ def passes_below_market(
         if user_filter.below_market_percent is not None
         else factor
     )
-    return float(listing.current_price_usd) <= avg * threshold
+    if float(listing.current_price_usd) > avg * threshold:
+        return False
+    # Выгода в $ (задача 95): процент от дешёвой машины — копейки.
+    min_usd = user_filter.below_market_min_usd
+    return not min_usd or avg - float(listing.current_price_usd) >= min_usd
 
 
 # Уровни приоритета фильтра при нехватке слотов за цикл (меньше = важнее).

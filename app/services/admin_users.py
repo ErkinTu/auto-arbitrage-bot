@@ -347,6 +347,7 @@ def get_user(session: Session, user_id: int) -> dict:
                     mileage_max_km=item.mileage_max_km,
                     price_max_usd=float(item.price_max_usd) if item.price_max_usd else None,
                     price_min_usd=float(item.price_min_usd) if item.price_min_usd else None,
+                    below_market_min_usd=item.below_market_min_usd,
                     below_market_only=item.below_market_only,
                     below_market_percent=item.below_market_percent,
                     skip_foreign=item.skip_foreign,

@@ -262,7 +262,7 @@ def _dto(**overrides) -> FilterDTO:
 
 
 def test_draft_round_trip_keeps_every_field() -> None:
-    item = _dto(fuel_groups="hybrid,electric", price_min_usd=3000.0)
+    item = _dto(fuel_groups="hybrid,electric", price_min_usd=3000.0, below_market_min_usd=1000)
     fields = fp.filter_fields(fp.draft_from_filter(item))
     assert fields == {
         "brand_id": 1,
@@ -275,6 +275,7 @@ def test_draft_round_trip_keeps_every_field() -> None:
         "price_min_usd": 3000.0,
         "below_market_only": True,
         "below_market_percent": 10,
+        "below_market_min_usd": 1000,
         "skip_foreign": False,
         "region": LOCAL,
         "brand_group": None,
@@ -707,3 +708,27 @@ def test_price_buttons_from_and_to() -> None:
     assert draft["price_min_usd"] is None
     draft, _ = fp.apply_choice({**draft, "price_min_usd": 2000.0, "price_max_usd": 9000.0}, "price", "any")
     assert (draft["price_min_usd"], draft["price_max_usd"]) == (None, None)
+
+
+
+# --- выгода в $ к «ниже рынка» (задача 95) -----------------------------------------------
+
+
+def test_deal_buttons_and_text() -> None:
+    # Без процента выгода включает самый мягкий порог — условие всегда видно в итоге.
+    draft, _ = fp.apply_choice(fp.new_draft(), "deal", "1000")
+    assert (draft["below_market_only"], draft["below_market_percent"], draft["below_market_min_usd"]) == (True, 5, 1000)
+    assert fp.step_value(draft, fp.STEP_MARKET) == "ниже на 5%+, выгода от $1 000"
+    assert "выгода от $1 000" in fp.summary(draft)
+    # Процент сохраняет выгоду, «Не важно» снимает всё.
+    draft, _ = fp.apply_choice(draft, "market", "20")
+    assert (draft["below_market_percent"], draft["below_market_min_usd"]) == (20, 1000)
+    draft, _ = fp.apply_choice(draft, "deal", "1000")
+    assert draft["below_market_min_usd"] is None
+    draft, _ = fp.apply_choice({**draft, "below_market_min_usd": 500}, "market", "off")
+    assert fp.filter_fields(draft)["below_market_min_usd"] is None
+    # Текстом — сумма в долларах.
+    draft, error = fp.apply_text(fp.new_draft(), fp.STEP_MARKET, "700")
+    assert error is None and draft["below_market_min_usd"] == 700 and draft["below_market_only"]
+    _, error = fp.apply_text(fp.new_draft(), fp.STEP_MARKET, "много")
+    assert error is not None

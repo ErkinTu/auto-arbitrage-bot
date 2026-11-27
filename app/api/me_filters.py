@@ -112,6 +112,7 @@ def _summary(item: bot_db.FilterDTO) -> str:
         mileage_max_km=item.mileage_max_km,
         price_max_usd=item.price_max_usd,
         price_min_usd=item.price_min_usd,
+        below_market_min_usd=item.below_market_min_usd,
         below_market_only=item.below_market_only,
         below_market_percent=item.below_market_percent,
         skip_foreign=item.skip_foreign,
@@ -143,6 +144,7 @@ def _serialize(item: bot_db.FilterDTO, telegram_id: int) -> dict:
         "price_max_usd": round(item.price_max_usd) if item.price_max_usd is not None else None,
         "price_min_usd": round(item.price_min_usd) if item.price_min_usd is not None else None,
         "below_market_percent": item.below_market_percent if item.below_market_only else None,
+        "below_market_min_usd": item.below_market_min_usd if item.below_market_only else None,
         "region": item.region,
         "fuel_groups": [g for g in (item.fuel_groups or "").split(",") if g],
         "legacy": (item.below_market_only and item.below_market_percent is None)
@@ -166,6 +168,7 @@ def _spec(session: Session, payload: PushFilterIn) -> pf.PushFilterSpec:
             mileage_max_km=payload.mileage_max_km,
             price_max_usd=payload.price_max_usd,
             price_min_usd=payload.price_min_usd,
+            below_market_min_usd=payload.below_market_min_usd,
             below_market_percent=payload.below_market_percent,
             region=payload.region,
             fuel_groups=list(payload.fuel_groups),

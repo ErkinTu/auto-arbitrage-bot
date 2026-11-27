@@ -144,6 +144,8 @@ def _upgrade_postgres_schema() -> None:
         "ALTER TABLE user_filters ADD COLUMN IF NOT EXISTS brand_ids VARCHAR(255)",
         # Цена «от» в фильтре пушей (задача 95): nullable, у старых фильтров — без нижней границы.
         "ALTER TABLE user_filters ADD COLUMN IF NOT EXISTS price_min_usd NUMERIC(14, 2)",
+        # Выгода в $ к «ниже рынка» (задача 95): nullable, у старых фильтров — только процент.
+        "ALTER TABLE user_filters ADD COLUMN IF NOT EXISTS below_market_min_usd INTEGER",
         # Телефон продавца для «WhatsApp» под альбомом (01.11.2026); nullable,
         # без бэкфилла — lalafo заполнит лента, mashina — нажатия.
         "ALTER TABLE listings ADD COLUMN IF NOT EXISTS seller_phone VARCHAR(20)",

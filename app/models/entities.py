@@ -586,6 +586,9 @@ class UserFilter(Base, TimestampMixin):
     below_market_only: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     # Порог «ниже рынка» в процентах (5/10/15/20); NULL = глобальный BOT_BELOW_AVG_FACTOR.
     below_market_percent: Mapped[int | None] = mapped_column(Integer)
+    # Выгода в $ (задача 95): «ниже рынка минимум на $X» вдобавок к проценту —
+    # −20 % от $1500 это $300, такие пуши шумят. Только вместе с «ниже рынка».
+    below_market_min_usd: Mapped[int | None] = mapped_column(Integer)
     # Пропускать зарубежные объявления (city = страна: Китай, США...) — там цены без растаможки.
     # Legacy: до региональных фильтров. Новые фильтры вместо этого задают region.
     skip_foreign: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
