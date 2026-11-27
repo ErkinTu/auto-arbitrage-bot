@@ -665,6 +665,15 @@ class SentNotification(Base):
     # этого списка». Карточки (топ с фото, одиночные) и строки до выката — NULL:
     # вычислять список по близости sent_at и марке было бы хрупко.
     batch_id: Mapped[int | None] = mapped_column(Integer)
+    # Повтор «цена снижена» (задача 51). `price_usd` — цена в ПОСЛЕДНЕМ пуше
+    # этому человеку (исходном или повторе): с ней сравнивается следующее
+    # снижение, поэтому серия мелких снижений дойдёт, когда наберёт порог, а одно
+    # большое не придёт дважды. NULL — строка до выката, цену восстанавливает
+    # история (`price_drop.price_at_send`). `sent_at` при повторе не меняется:
+    # по нему считают итоги триала и счётчики фильтров.
+    price_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+    price_drop_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    price_drop_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
 class Payment(Base, TimestampMixin):

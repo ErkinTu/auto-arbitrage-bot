@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from app.bot.digest import OTHER_BRANDS_LABEL
 from app.bot.matching import PendingNotification, is_foreign
+from app.bot.price_drop import drop_line
 from app.core.config import get_settings
 from app.services.fuel import fuel_groups_label
 from app.services.phones import display_phone
@@ -957,6 +958,10 @@ def format_notification(p: PendingNotification) -> str:
     неизвестном пробеге — все пробеги, и это сказано прямо.
     """
     lines = [f"<b>{html.escape(card_heading(p))}</b>"]
+    # Повтор «цена снижена» (задача 51): новость — в первой строке, она видна
+    # в push-превью; название машины сразу под ней.
+    if p.previous_price_usd is not None and p.price_usd is not None:
+        lines.insert(0, f"<b>{drop_line(p.previous_price_usd, p.price_usd)}</b>")
 
     if p.price_usd is not None:
         price_line = f"💰 ${_fmt_int(round(p.price_usd))}"
@@ -1022,8 +1027,13 @@ def format_notification_legacy(p: PendingNotification) -> str:
     if is_foreign(p.city):
         foreign_note = "🌍 <b>Внимание: авто находится за рубежом</b>\n"
 
+    heading = (
+        drop_line(p.previous_price_usd, p.price_usd)
+        if p.previous_price_usd is not None and p.price_usd is not None
+        else "🚗 Новое объявление по вашему фильтру"
+    )
     return (
-        "🚗 Новое объявление по вашему фильтру\n\n"
+        f"{heading}\n\n"
         f"<b>{title}</b>\n"
         f"Год: {year} · Пробег: {mileage}\n"
         f"Цена: <b>{price}</b>{below}\n"
@@ -1064,7 +1074,10 @@ def _plural(count: int, one: str, few: str, many: str) -> str:
 def _digest_item(index: int, note: PendingNotification) -> str:
     details = []
     if note.price_usd is not None:
-        details.append(f"💰 ${_fmt_int(round(note.price_usd))}")
+        price = f"💰 ${_fmt_int(round(note.price_usd))}"
+        if note.previous_price_usd is not None:
+            price = f"💸 было ${_fmt_int(round(note.previous_price_usd))} → ${_fmt_int(round(note.price_usd))}"
+        details.append(price)
     percent = round(note.below_market_percent) if note.below_market_percent is not None else 0
     if percent > 0:
         details.append(f"на {percent}% ниже рынка")

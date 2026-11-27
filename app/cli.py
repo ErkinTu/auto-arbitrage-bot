@@ -667,6 +667,25 @@ def command_market_basis(args: argparse.Namespace) -> None:
         print(f"{row.avg_per_day:>10.1f} {row.median_per_day:>10.1f}  {row.label}")
 
 
+def command_price_drop_volume(args: argparse.Namespace) -> None:
+    """Замер повторов «цена снижена» при разных порогах (задача 51). Только чтение."""
+    from app.bot.campaigns import price_drop_volume
+
+    variants = [(100.0, 3.0), (200.0, 3.0), (200.0, 5.0), (500.0, 5.0)]
+    with SessionLocal() as session:
+        sent_rows, rows = price_drop_volume(session, days=args.days, variants=variants)
+    print(
+        f"Отправок по подешевевшим за {args.days} дн. (без «все авто»): {sent_rows}\n"
+        "Верхняя граница: ночная пауза, доступ и фильтр не проверяются.\n"
+    )
+    print(f"{'всего':>7} {'в сутки':>8} {'людей':>6} {'на чел./сут':>12} {'макс. чел./сут':>15}  пороги")
+    for row in rows:
+        print(
+            f"{row.total:>7} {row.per_day:>8.1f} {row.users:>6} {row.per_user_day:>12.2f}"
+            f" {row.max_user_day:>15}  {row.label}"
+        )
+
+
 def command_broadcast(args: argparse.Namespace) -> None:
     """Разовая рассылка сегменту. Без --send — сухой прогон: размер и примеры."""
     from app.bot.campaigns import recipients_for, send_campaign
@@ -904,6 +923,13 @@ def parser() -> argparse.ArgumentParser:
     )
     basis.add_argument("--days", type=int, default=7)
     basis.set_defaults(func=command_market_basis)
+
+    drops = sub.add_parser(
+        "price-drop-volume",
+        help="Price-drop repeat pushes per day at several thresholds (read only)",
+    )
+    drops.add_argument("--days", type=int, default=7)
+    drops.set_defaults(func=command_price_drop_volume)
 
     broadcast = sub.add_parser(
         "broadcast", help="One-off message to a user segment (dry run unless --send)"

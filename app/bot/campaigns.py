@@ -353,3 +353,90 @@ def send_campaign(session: Session, segment: str, recipients: list[Recipient]) -
         time.sleep(SEND_PAUSE_SECONDS)
     return outcomes
 
+
+
+@dataclass(slots=True, frozen=True)
+class DropVolumeRow:
+    label: str
+    total: int
+    users: int
+    per_day: float
+    per_user_day: float  # в среднем на получившего, в сутки
+    max_user_day: int  # больше всего одному человеку за одни сутки
+
+
+def price_drop_volume(
+    session: Session, *, days: int, variants: list[tuple[float, float]]
+) -> tuple[int, list[DropVolumeRow]]:
+    """Сколько повторов «цена снижена» ушло бы за `days` дней при порогах (задача 51).
+
+    Только чтение. Берёт строки `sent_notifications` по объявлениям, у которых
+    за период было снижение, и прогоняет правила `price_drop.simulate_repeats`
+    (паузы — из настроек, пороги — из `variants`). Фильтры «все авто» и
+    удалённые не считаются — им повторов нет. Верхняя граница: ночную паузу,
+    доступ человека и сам фильтр на момент снижения не проверяем.
+    """
+    from dataclasses import replace
+
+    from app.bot.matching import (
+        PRIORITY_ALL_CARS,
+        filter_priority,
+        load_price_events,
+        recent_drop_times,
+    )
+    from app.bot.price_drop import DropRule, price_at_send, simulate_repeats
+    from app.models import SentNotification
+
+    now = utcnow()
+    start = now - timedelta(days=days)
+    base_rule = DropRule.from_settings(get_settings())
+    drop_ids = set(recent_drop_times(session, start))
+    if not drop_ids:
+        return 0, []
+    rows = session.execute(
+        select(SentNotification, UserFilter, Listing.current_price_usd)
+        .join(UserFilter, UserFilter.id == SentNotification.filter_id)
+        .join(Listing, Listing.id == SentNotification.listing_id)
+        .where(SentNotification.listing_id.in_(drop_ids))
+    ).all()
+    rows = [row for row in rows if filter_priority(row[1]) != PRIORITY_ALL_CARS]
+    events = load_price_events(session, {row[0].listing_id for row in rows})
+
+    result: list[DropVolumeRow] = []
+    for min_usd, min_percent in variants:
+        rule = replace(base_rule, min_usd=min_usd, min_percent=min_percent)
+        per_user_day: Counter = Counter()
+        users: set[int] = set()
+        total = 0
+        for sent, _, current in rows:
+            listing_events = events.get(sent.listing_id, [])
+            pushed = (
+                float(sent.price_usd)
+                if sent.price_usd is not None
+                else price_at_send(
+                    sent.sent_at, listing_events, float(current) if current is not None else None
+                )
+            )
+            moments = simulate_repeats(
+                sent_at=sent.sent_at,
+                pushed_usd=pushed,
+                events=listing_events,
+                start=start,
+                now=now,
+                rule=rule,
+            )
+            for moment in moments:
+                total += 1
+                users.add(sent.user_id)
+                per_user_day[(sent.user_id, moment.date())] += 1
+        result.append(
+            DropVolumeRow(
+                label=f"от ${min_usd:g} и {min_percent:g} %",
+                total=total,
+                users=len(users),
+                per_day=total / days,
+                per_user_day=(total / len(users) / days) if users else 0.0,
+                max_user_day=max(per_user_day.values(), default=0),
+            )
+        )
+    return len(rows), result

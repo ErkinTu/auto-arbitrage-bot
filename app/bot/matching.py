@@ -25,6 +25,7 @@ from app.models import (
     Source,
     UserFilter,
 )
+from app.bot.price_drop import DropRule, PriceEvent, drop_repeat_price, price_at_send
 from app.services.images import real_photo
 from app.services.fuel import fuel_display, unpack_fuel_groups
 from app.services.access_schedule import active_tier, load_active_tiers
@@ -76,6 +77,9 @@ class PendingNotification:
     gearbox: str | None = None
     fuel: str | None = None
     body_type: str | None = None
+    # Повтор «цена снижена» (задача 51): цена в прошлом пуше этому человеку.
+    # None — обычный пуш; иначе карточка начинается с «было → стало».
+    previous_price_usd: float | None = None
 
 
 # База «цены рынка». Рассылка, витрина и превью — на средней; медиана только
@@ -197,6 +201,50 @@ def price_change_times(session: Session, since: datetime) -> dict[int, datetime]
     return {listing_id: observed_at for listing_id, observed_at in rows}
 
 
+def recent_drop_times(session: Session, since: datetime) -> dict[int, datetime]:
+    """Последнее СНИЖЕНИЕ цены по объявлению с момента since (для повторов)."""
+    rows = session.execute(
+        select(ListingStatusHistory.listing_id, func.max(ListingStatusHistory.observed_at))
+        .where(price_drop_condition(), ListingStatusHistory.observed_at >= since)
+        .group_by(ListingStatusHistory.listing_id)
+    )
+    return {listing_id: observed_at for listing_id, observed_at in rows}
+
+
+def load_price_events(session: Session, listing_ids: set[int]) -> dict[int, list[PriceEvent]]:
+    """Все изменения цены по объявлениям — восстановить цену в момент старого пуша."""
+    events: dict[int, list[PriceEvent]] = {}
+    if not listing_ids:
+        return events
+    rows = session.execute(
+        select(
+            ListingStatusHistory.listing_id,
+            ListingStatusHistory.observed_at,
+            ListingStatusHistory.details,
+        ).where(
+            ListingStatusHistory.event_type == "price_changed",
+            ListingStatusHistory.listing_id.in_(listing_ids),
+        )
+    )
+    for listing_id, observed_at, details in rows:
+        details = details or {}
+        events.setdefault(listing_id, []).append(
+            PriceEvent(
+                observed_at=observed_at,
+                old_usd=_float_or_none(details.get("old_usd")),
+                new_usd=_float_or_none(details.get("new_usd")),
+            )
+        )
+    return events
+
+
+def _float_or_none(value) -> float | None:
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def published_before_filter(
     listing: Listing, user_filter: UserFilter, price_changed_at: datetime | None
 ) -> bool:
@@ -226,6 +274,7 @@ def build_pending(
     source_names: dict[int, str],
     brand_names: dict[int, str],
     model_names: dict[int, str],
+    previous_price_usd: float | None = None,
 ) -> PendingNotification:
     """Сборка DTO уведомления — общая для рассылки и для превью нового фильтра."""
     return PendingNotification(
@@ -253,6 +302,7 @@ def build_pending(
         gearbox=listing.gearbox,
         fuel=fuel_display(listing.fuel_type, listing.fuel_group),
         body_type=listing.body_type,
+        previous_price_usd=previous_price_usd,
     )
 
 
@@ -539,6 +589,9 @@ class _Candidate:
     listing: Listing
     user_filter: UserFilter
     user: BotUser
+    # Повтор «цена снижена»: строка прошлой отправки и цена в ней («было»).
+    sent_row: SentNotification | None = None
+    previous_price_usd: float | None = None
 
 
 def _candidate_rank(candidate: _Candidate) -> tuple[int, float, int]:
@@ -567,6 +620,7 @@ def match_new_listings(
     require_photo: bool = False,
     max_below_percent: float = 0,
     cycle_counts: dict[int, int] | None = None,
+    price_drop: DropRule | None = None,
 ) -> list[PendingNotification]:
     """Подбирает пары (пользователь, новое объявление), фиксирует отправку, возвращает DTO.
 
@@ -610,9 +664,36 @@ def match_new_listings(
     тарифа — один на цикл (решение владельца 31.10.2026): волна получает только
     остаток. Словарь дополняется отобранным здесь, чтобы следующая волна видела
     расход. None — потолок считается только по этому вызову.
+
+    price_drop — повтор «цена снижена» (задача 51, `bot/price_drop.py`): машина,
+    уже присланная человеку, приходит ещё раз, если с прошлого пуша ему
+    подешевела заметно. Только фильтрам марка/модель и «ниже рынка»; строка
+    `sent_notifications` при этом обновляется, а не добавляется. Повтор живёт
+    по общим правилам: фильтр, чёрный список, потолок цикла, отставание тарифа.
+    None — повторов нет (прежнее поведение).
     """
     listings = find_new_listings(session, since, max_age_hours=max_age_hours)
     now = utcnow()
+    # Повторы: снижения за окно `price_drop.window` — оно шире окна кандидатов,
+    # потому что повтор ждёт паузы после прошлого пуша. Объявления, которые
+    # попали сюда только ради повтора, новыми пушами не уходят (`repeat_only`).
+    drop_times: dict[int, datetime] = {}
+    repeat_only: set[int] = set()
+    if price_drop is not None:
+        drop_times = recent_drop_times(session, now - price_drop.window)
+        known = {listing.id for listing in listings}
+        extra_ids = set(drop_times) - known
+        if extra_ids:
+            extra = session.scalars(
+                select(Listing).where(
+                    Listing.id.in_(extra_ids),
+                    Listing.is_active.is_(True),
+                    Listing.current_price_usd.is_not(None),
+                    Listing.current_price_usd >= MIN_PLAUSIBLE_PRICE_USD,
+                )
+            ).all()
+            listings.extend(extra)
+            repeat_only = {listing.id for listing in extra}
     if require_photo:
         listings = [listing for listing in listings if has_real_photo(listing)]
     if not listings:
@@ -663,6 +744,24 @@ def match_new_listings(
             )
         )
     }
+    # Строки прошлых отправок по подешевевшим — их повтор обновит. Цену в
+    # момент старого пуша (до выката её не писали) восстанавливаем по истории.
+    sent_rows: dict[tuple[int, int], SentNotification] = {}
+    price_events: dict[int, list[PriceEvent]] = {}
+    if price_drop is not None and drop_times:
+        drop_listing_ids = [lid for lid in listing_ids if lid in drop_times]
+        if drop_listing_ids:
+            sent_rows = {
+                (row.user_id, row.listing_id): row
+                for row in session.scalars(
+                    select(SentNotification).where(
+                        SentNotification.listing_id.in_(drop_listing_ids)
+                    )
+                )
+            }
+            price_events = load_price_events(
+                session, {row.listing_id for row in sent_rows.values() if row.price_usd is None}
+            )
 
     estimate_cache: dict[int, MarketEstimate | None] = {}
     source_names: dict[int, str] = {
@@ -717,16 +816,35 @@ def match_new_listings(
 
         for user_filter, user in candidates:
             key = (user.id, listing.id)
-            if key in already_sent or key in claimed:
+            if key in claimed:
                 continue
-            # Точка отсчёта фильтра: объявления, появившиеся ДО его создания, —
-            # не новинки для этого человека, а backfill. Без этой проверки
-            # свежесозданный фильтр забирал всё окно lookback разом.
-            event_at = event_times.get(listing.id)
-            if event_at is not None and event_at < user_filter.created_at:
-                continue
-            if published_before_filter(listing, user_filter, price_changes.get(listing.id)):
-                continue
+            sent_row: SentNotification | None = None
+            previous_price: float | None = None
+            if key in already_sent:
+                # Уже присланное — только повтором «цена снижена».
+                sent_row = sent_rows.get(key)
+                if sent_row is None or filter_priority(user_filter) == PRIORITY_ALL_CARS:
+                    continue
+                previous_price = _repeat_price(
+                    sent_row, listing, drop_times.get(listing.id), now, price_drop, price_events
+                )
+                if previous_price is None:
+                    continue
+                event_at = drop_times[listing.id]
+                # Снижение до создания фильтра — не новость для этого фильтра.
+                if _as_aware(event_at) < _as_aware(user_filter.created_at):
+                    continue
+            else:
+                if listing.id in repeat_only:
+                    continue
+                # Точка отсчёта фильтра: объявления, появившиеся ДО его создания, —
+                # не новинки для этого человека, а backfill. Без этой проверки
+                # свежесозданный фильтр забирал всё окно lookback разом.
+                event_at = event_times.get(listing.id)
+                if event_at is not None and event_at < user_filter.created_at:
+                    continue
+                if published_before_filter(listing, user_filter, price_changes.get(listing.id)):
+                    continue
             # Отставание дешёвого тарифа. `event_at is None` не задерживаем:
             # случай недостижим (объявления отобраны по событиям в окне), а
             # «задержать навсегда» хуже, чем «отдать сразу» — окно конечно.
@@ -778,6 +896,8 @@ def match_new_listings(
                     listing=listing,
                     user_filter=user_filter,
                     user=user,
+                    sent_row=sent_row,
+                    previous_price_usd=previous_price,
                 )
             )
             order += 1
@@ -800,14 +920,27 @@ def match_new_listings(
             cycle_counts[user_id] = cycle_counts.get(user_id, 0) + len(selected)
         for candidate in selected:
             already_sent.add((user_id, candidate.listing.id))
-            session.add(
-                SentNotification(
-                    user_id=user_id,
-                    listing_id=candidate.listing.id,
-                    filter_id=candidate.user_filter.id,
-                    below_market_percent=_percent_column(candidate.below_percent),
+            if candidate.sent_row is not None:
+                # Повтор: та же строка, новая цена — с ней сравнится следующее
+                # снижение. `sent_at` не трогаем (итоги триала, счётчики фильтров),
+                # номер пачки сбрасываем — его заново поставит дайджест.
+                row = candidate.sent_row
+                row.price_usd = candidate.listing.current_price_usd
+                row.price_drop_sent_at = now
+                row.price_drop_count = (row.price_drop_count or 0) + 1
+                row.filter_id = candidate.user_filter.id
+                row.below_market_percent = _percent_column(candidate.below_percent)
+                row.batch_id = None
+            else:
+                session.add(
+                    SentNotification(
+                        user_id=user_id,
+                        listing_id=candidate.listing.id,
+                        filter_id=candidate.user_filter.id,
+                        below_market_percent=_percent_column(candidate.below_percent),
+                        price_usd=candidate.listing.current_price_usd,
+                    )
                 )
-            )
             pending.append(
                 build_pending(
                     candidate.listing,
@@ -818,11 +951,39 @@ def match_new_listings(
                     source_names=source_names,
                     brand_names=brand_names,
                     model_names=model_names,
+                    previous_price_usd=candidate.previous_price_usd,
                 )
             )
 
     session.commit()
     return pending
+
+
+def _repeat_price(
+    row: SentNotification,
+    listing: Listing,
+    drop_at: datetime | None,
+    now: datetime,
+    rule: DropRule | None,
+    price_events: Mapping[int, list[PriceEvent]],
+) -> float | None:
+    """«Было» для повтора «цена снижена», если он положен этому человеку сейчас."""
+    if rule is None or listing.current_price_usd is None:
+        return None
+    current = float(listing.current_price_usd)
+    if row.price_usd is not None:
+        pushed = float(row.price_usd)
+    else:
+        pushed = price_at_send(row.sent_at, price_events.get(listing.id, ()), current)
+    return drop_repeat_price(
+        sent_at=row.sent_at,
+        last_repeat_at=row.price_drop_sent_at,
+        pushed_usd=pushed,
+        drop_at=drop_at,
+        current_usd=current,
+        now=now,
+        rule=rule,
+    )
 
 
 def _percent_column(value: float | None) -> Decimal | None:
@@ -946,6 +1107,7 @@ def preview_for_filter(
                 listing_id=listing.id,
                 filter_id=user_filter.id,
                 below_market_percent=_percent_column(below_percent),
+                price_usd=listing.current_price_usd,
             )
         )
         pending.append(

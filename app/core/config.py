@@ -232,6 +232,20 @@ class Settings(BaseSettings):
     # Старое имя BOT_MAX_NOTIFICATIONS_PER_USER_PER_CYCLE больше не читается.
     bot_max_notifications_per_user_per_cycle_full: int = 50
     bot_max_notifications_per_user_per_cycle_delayed: int = 20
+    # Повтор «цена снижена» (задача 51, решение владельца 27.11.2026): машина,
+    # которая уже приходила человеку, приходит ещё раз, если подешевела заметно —
+    # на `min_usd` И на `min_percent` от цены в прошлом пуше этому человеку.
+    # Только фильтрам с маркой/моделью или «ниже рынка» («все авто» — нет).
+    # Первый повтор — не раньше `first_delay_minutes` после исходного пуша
+    # (продавец часто правит цену сразу после подачи), дальше — не чаще раза в
+    # `repeat_hours`. Снижение старше `window_hours` уже не новость.
+    # Выключено по умолчанию: включать после замера `cli.py price-drop-volume`.
+    bot_price_drop_enabled: bool = False
+    bot_price_drop_min_usd: float = 100.0
+    bot_price_drop_min_percent: float = 3.0
+    bot_price_drop_first_delay_minutes: int = 60
+    bot_price_drop_repeat_hours: int = 24
+    bot_price_drop_window_hours: int = 24
     # Разовая подборка сразу после создания фильтра — противовес точке отсчёта
     # (без неё человек сидит в тишине до первой новой машины).
     # 3, а не 10: превью — доказательство «фильтр работает», а не лента; десять
