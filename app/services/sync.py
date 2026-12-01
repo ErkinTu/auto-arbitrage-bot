@@ -64,7 +64,10 @@ def _set_current_fields(listing: Listing, item: NormalizedListing) -> None:
     listing.engine_volume = item.engine_volume
     listing.fuel_type = item.fuel_type
     listing.gearbox = item.gearbox
-    listing.drive_type = item.drive_type
+    # Привод у mashina ставит разметка по спискам API (services/drive_labeling.py):
+    # в ленте его нет, и пустое значение из ленты не должно стирать размеченное.
+    if item.drive_type is not None:
+        listing.drive_type = item.drive_type
     listing.steering_wheel = item.steering_wheel
     listing.city = item.city
     # Фото без него в ответе (лента lalafo, упавшая карточка) не затирает
@@ -95,7 +98,11 @@ def _set_current_fields(listing: Listing, item: NormalizedListing) -> None:
         if cleaned != listing.description or listing.description_fetched_at is None:
             listing.description = cleaned
             listing.description_fetched_at = utcnow()
-    listing.customs_status = item.customs_status
+    # Растаможку mashina ставит разметка по спискам API (services/customs_labeling.py):
+    # в ленте её нет, нормализатор отдаёт 'unknown' — он не должен стирать
+    # размеченное (у lalafo 'unknown' при обходе без карточки — тоже не новость).
+    if item.customs_status != "unknown" or not listing.customs_status:
+        listing.customs_status = item.customs_status
     listing.seller_type = item.seller_type
     listing.is_verified_seller = item.is_verified_seller
     listing.is_official_dealer = item.is_official_dealer
@@ -123,7 +130,7 @@ def _append_price_history(session: Session, listing: Listing, item: NormalizedLi
             price_kgs=item.price_kgs,
             price_usd=item.price_usd,
             mileage_km_snapshot=item.mileage_km,
-            customs_status_snapshot=item.customs_status,
+            customs_status_snapshot=listing.customs_status or item.customs_status,
             observed_at=utcnow(),
         )
     )

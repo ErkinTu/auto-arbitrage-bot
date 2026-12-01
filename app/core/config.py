@@ -443,6 +443,14 @@ class Settings(BaseSettings):
     # маркам (fresh идёт по created_at и поднятые старые не видит). 0 — выключено.
     mashina_ups_fresh_pages: int = 1
     mashina_fuel_full_enabled: bool = True
+    # Привод mashina — разметка по спискам API, как топливо (services/drive_labeling.py).
+    # 0 страниц — свежая разметка в боте выключена; полная идёт ночью вместе с топливом.
+    mashina_drive_fresh_pages: int = 1
+    mashina_drive_full_enabled: bool = True
+    # Растаможка mashina — разметка по спискам API `is_customs_cleared` (services/customs_labeling.py).
+    # 0 страниц — свежая разметка в боте выключена; полная идёт ночью вслед за приводом.
+    mashina_customs_fresh_pages: int = 1
+    mashina_customs_full_enabled: bool = True
     full_scan_brand_pause_seconds: int = 60
     full_scan_page_size: int = 100
     full_scan_max_pages: int = 100

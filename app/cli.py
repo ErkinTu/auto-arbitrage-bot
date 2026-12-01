@@ -613,6 +613,32 @@ def command_price_history_cleanup(args: argparse.Namespace) -> None:
             print("сухой прогон: ничего не удалено (добавьте --apply)")
 
 
+def command_drive_backfill(args: argparse.Namespace) -> None:
+    """Привод старым объявлениям mashina (10.11.2026) — один раз после выката:
+    полная разметка через API (~550 запросов; то же делает worker еженощно).
+    Запускать синхронно с `</dev/null`, не фоном поверх ssh."""
+    from app.worker import run_mashina_drive_labeling
+
+    report = run_mashina_drive_labeling()
+    print(
+        f"mashina: запросов {report.requests}, увидено {report.seen}, "
+        f"размечено {report.updated}, сбои: {report.failed or 'нет'}"
+    )
+
+
+def command_customs_backfill(args: argparse.Namespace) -> None:
+    """Растаможка старым объявлениям mashina (задача 86) — один раз после выката:
+    полная разметка через API (~370 запросов; то же делает worker еженощно).
+    Запускать синхронно с `</dev/null`, не фоном поверх ssh."""
+    from app.worker import run_mashina_customs_labeling
+
+    report = run_mashina_customs_labeling()
+    print(
+        f"mashina: запросов {report.requests}, увидено {report.seen}, "
+        f"размечено {report.updated}, сбои: {report.failed or 'нет'}"
+    )
+
+
 def command_fuel_backfill(args: argparse.Namespace) -> None:
     """Группа топлива для старых объявлений (план 01.11.2026, п. Е) — один раз
     после выката. lalafo — из `fuel_type` (секунды), mashina — полная разметка
@@ -913,6 +939,17 @@ def parser() -> argparse.ArgumentParser:
         "--all", action="store_true", help="also move forward already filled rows (not only NULL)"
     )
     updated_backfill.set_defaults(func=command_source_updated_backfill)
+    drive = sub.add_parser(
+        "drive-backfill",
+        help="Fill listings.drive_type for mashina via API drive_type lists",
+    )
+    drive.set_defaults(func=command_drive_backfill)
+
+    customs = sub.add_parser(
+        "customs-backfill",
+        help="Fill listings.customs_status for mashina via API is_customs_cleared lists",
+    )
+    customs.set_defaults(func=command_customs_backfill)
 
     volume = sub.add_parser(
         "preset-volume",

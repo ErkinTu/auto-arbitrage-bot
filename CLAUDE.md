@@ -410,6 +410,11 @@ httpx, pydantic-settings. Зависимости через **uv**. Линт/т�
   lalafo — нормализатор из «Топливо». `fuel_group` вне `payload_hash`, у
   mashina нормализатор её не знает и синк её не затирает. Неизвестное топливо
   под выбранные типы не попадает. После выката — `cli.py fuel-backfill`.
+  **Привод и растаможка mashina** (задача 86, `feature/mashina-customs`, на проде нет) —
+  тем же способом: `services/drive_labeling.py` (`drive_type`: полный/передний/задний) и
+  `services/customs_labeling.py` (булев `is_customs_cleared` → `cleared`/`not_cleared`,
+  ~67 % парка, остальные `unknown`); синк не затирает их пустым/`unknown`. После выката —
+  `cli.py drive-backfill`, `cli.py customs-backfill`, `rebuild-stats`.
 
 - **Три даты объявления** (задача 99, 01.12.2026, `feature/source-updated-at`, на проде нет;
   `services/source_dates.py`): размещено — `source_created_at`, обновлено продавцом —
@@ -517,6 +522,8 @@ docker compose exec -T worker uv run python -m app.cli <cmd>
 `fuel-backfill [--source]` (группа топлива старым объявлениям: lalafo из
 `fuel_type`, mashina — разметка через API, ~20 мин; один раз после выката),
 `source-updated-backfill` (дата обновления у продавца из колонок, пачками; один раз после выката задачи 99),
+`drive-backfill` / `customs-backfill` (привод / растаможка mashina по спискам API,
+~550 / ~370 запросов; один раз после выката, дальше — ночью worker),
 `lalafo-maintenance` (валидатор карточек lalafo + фолбэк «зависших» сейчас, не
 дожидаясь полуночи — после простоя прокси или смены потолка),
 `preset-volume [--days 7]` (сколько «ниже рынка» в сутки по КР при 5–25% и по

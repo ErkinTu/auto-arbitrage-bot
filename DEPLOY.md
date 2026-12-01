@@ -252,6 +252,29 @@ rsync -avn -e "ssh -i $KEY" --exclude '.env' --exclude '.venv' --exclude '.git' 
 - На будущее чище — приватный git-репозиторий и `git pull` на сервере вместо
   rsync (тогда `.env` держат отдельно, а не заливают из локали).
 
+### Разовые бэкфиллы после выката разметки mashina (привод, растаможка — задача 86)
+
+Колонок не добавляется, `migrate` ничего не делает. Разметка привода и
+растаможки сама догоняет старые объявления только ночным проходом worker-а
+(вслед за топливом, `[FULL_SCAN_HOUR, BOT_ACTIVE_START_HOUR)`); чтобы не ждать
+ночи — один раз после `up -d --build`, **синхронно, с `</dev/null`, не фоном
+поверх ssh** (коммит после каждой страницы, обрыв не страшен, но и не нужен):
+
+```bash
+docker compose exec -T worker uv run python -m app.cli drive-backfill </dev/null    # ~550 запросов, ~20 мин
+docker compose exec -T worker uv run python -m app.cli customs-backfill </dev/null  # ~370 запросов, ~10–15 мин
+docker compose exec -T worker uv run python -m app.cli rebuild-stats </dev/null     # когорты daily_market_stats по растаможке
+```
+
+Ожидаемо (замер 01.12.2026): привод — ~100 % активных mashina, растаможка —
+~67 % (`cleared` ≈ 53 %, `not_cleared` ≈ 14 %, остальное `unknown` — продавец не
+заполнил). Проверка:
+`SELECT customs_status, count(*) FROM listings l JOIN sources s ON s.id=l.source_id
+WHERE s.name='mashina.kg' AND l.is_active GROUP BY 1;`
+Выключатели (в серверном `.env`): `MASHINA_DRIVE_FRESH_PAGES=0` /
+`MASHINA_CUSTOMS_FRESH_PAGES=0` (бот), `MASHINA_DRIVE_FULL_ENABLED=false` /
+`MASHINA_CUSTOMS_FULL_ENABLED=false` (ночь).
+
 ### Миграции при `up -d --build`: сервис `migrate` (с 10.2026)
 
 Схему и сид (`init-db` + `seed`) выполняет **один** одноразовый контейнер
