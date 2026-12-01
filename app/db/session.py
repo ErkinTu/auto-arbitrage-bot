@@ -159,6 +159,9 @@ def _upgrade_postgres_schema() -> None:
         # Лента сайта (09.11.2026): «свежие» с курсором по (first_seen_at, id),
         # только активные — частичный индекс в разы меньше полного.
         "CREATE INDEX IF NOT EXISTS ix_listing_feed_fresh ON listings (first_seen_at DESC, id DESC) WHERE is_active",
+        # «Отправлял ли бот это объявление» — проверка перехода по числовому id
+        # (задача 97, services/numeric_links.py); уникальный индекс начинается с user_id.
+        "CREATE INDEX IF NOT EXISTS ix_sent_notifications_listing ON sent_notifications (listing_id)",
     )
     for statement in statements:
         _apply(statement)
