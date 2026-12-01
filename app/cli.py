@@ -636,6 +636,20 @@ def command_fuel_backfill(args: argparse.Namespace) -> None:
         )
 
 
+def command_source_updated_backfill(args: argparse.Namespace) -> None:
+    """`listings.source_updated_at` (дата обновления у продавца, задача 99) —
+    один раз после выката. Из `source_created_at`/`source_upped_at` (те же
+    даты, что в raw_payloads, только последние), пачками по id, без запросов
+    к источникам; секунды–минуты. Повтор безопасен."""
+    from app.services.source_dates import backfill_source_updated_at
+
+    with SessionLocal() as session:
+        updated = backfill_source_updated_at(
+            session, batch_size=args.batch_size, only_missing=not args.all
+        )
+    print(f"source_updated_at: обновлено {updated} строк")
+
+
 def command_preset_volume(args: argparse.Namespace) -> None:
     """Объём «ниже рынка» в сутки по КР при разных порогах и по пресетам.
 
@@ -889,6 +903,16 @@ def parser() -> argparse.ArgumentParser:
     )
     fuel.add_argument("--source", choices=list(SOURCE_NAMES), default=None)
     fuel.set_defaults(func=command_fuel_backfill)
+
+    updated_backfill = sub.add_parser(
+        "source-updated-backfill",
+        help="Fill listings.source_updated_at = max(source_created_at, source_upped_at), batched; idempotent",
+    )
+    updated_backfill.add_argument("--batch-size", type=int, default=5000)
+    updated_backfill.add_argument(
+        "--all", action="store_true", help="also move forward already filled rows (not only NULL)"
+    )
+    updated_backfill.set_defaults(func=command_source_updated_backfill)
 
     volume = sub.add_parser(
         "preset-volume",

@@ -565,7 +565,15 @@ class PublicListing(BaseModel):
     price_kgs: int | None
     price_drop_usd: int | None
     market: PublicMarket | None
+    # Размещено на источнике (дата создания; без неё — first_seen_at).
     published_at: datetime
+    # Обновлено продавцом на источнике: max(создано, поднято) — mashina «Обновлено»
+    # (`upped_at`), lalafo `updated_time`; null — источник даты не дал (задача 99).
+    source_updated_at: datetime | None = None
+    # Что показывать в ленте («обновлено N дн. назад») и ключ сортировки «Свежие»:
+    # source_updated_at, без неё — first_seen_at. Всегда есть.
+    updated_at: datetime
+    # Получено нами: когда объявление впервые попало в базу.
     first_seen_at: datetime
     is_active: bool
     deactivated_at: datetime | None

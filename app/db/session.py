@@ -162,6 +162,14 @@ def _upgrade_postgres_schema() -> None:
         # «Отправлял ли бот это объявление» — проверка перехода по числовому id
         # (задача 97, services/numeric_links.py); уникальный индекс начинается с user_id.
         "CREATE INDEX IF NOT EXISTS ix_sent_notifications_listing ON sent_notifications (listing_id)",
+        # Дата обновления у продавца (задача 99, 01.12.2026, services/source_dates.py):
+        # nullable, бэкфилл — `cli.py source-updated-backfill` после выката.
+        "ALTER TABLE listings ADD COLUMN IF NOT EXISTS source_updated_at TIMESTAMPTZ",
+        # «Свежие» = по дате обновления у продавца, без неё — по дате получения.
+        # Индекс по тому же выражению, что в `public_feed._fresh_key` (иначе
+        # планировщик его не сопоставит), частичный — как ix_listing_feed_fresh.
+        "CREATE INDEX IF NOT EXISTS ix_listing_feed_updated ON listings "
+        "((COALESCE(source_updated_at, first_seen_at)) DESC, id DESC) WHERE is_active",
     )
     for statement in statements:
         _apply(statement)

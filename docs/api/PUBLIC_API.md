@@ -100,6 +100,21 @@
 `{bot_url, code, poll_token, expires_at}`; `POST /auth/tg/poll {poll_token}` → `{status: pending|confirmed|denied|expired, me}`,
 при `confirmed` — `Set-Cookie` сессии (один раз). Для мобильного приложения не годится (cookie сайта) — у него свой вход позже.
 
+**Даты объявления** (задача 99, 01.12.2026, `services/source_dates.py`; поля аддитивные):
+
+| Поле | Что это | Откуда |
+|---|---|---|
+| `published_at` | размещено на источнике (создание) | mashina `created_at` («Создано»), lalafo `created_time` (переподача у lalafo ставит новую); без даты — `first_seen_at` |
+| `source_updated_at` | обновлено/поднято продавцом, `null` — источник даты не дал | max(создано, поднято): mashina `upped_at` («Обновлено» на сайте), lalafo `updated_time` |
+| `updated_at` | что показывать в ленте («обновлено N дн. назад»); ключ `sort=fresh` | `source_updated_at`, без неё — `first_seen_at`; всегда есть |
+| `first_seen_at` | получено нами — когда объявление впервые попало в базу | наш обход |
+
+`sort=fresh` с 01.12.2026 — по `updated_at` (было — по `first_seen_at`): поднятое продавцом старое
+объявление встаёт наверх, как на самих площадках. Индекс — `ix_listing_feed_updated` по выражению
+`COALESCE(source_updated_at, first_seen_at)` (частичный, `WHERE is_active`); `new_24h` по-прежнему
+«получено нами за 24 ч», «Лучшее» отбирается по дате получения. Старый курсор `fresh` после выката
+листает уже по новой дате (формат тот же) — не ломается, но место в ленте может сдвинуться.
+
 `public_id` (18.11.2026) — публичный id для адресов сайта (`/car/Q041bg`, Sqids, `services/public_ids.py`);
 null — выключено (`PUBLIC_ID_ALPHABET` пуст). Ручки `/listings/{id}`, `/description`, `/media`, `/similar`,
 `?ids=` и `near=` принимают и публичный id, и (пока, ~60 дней) числовой. `id` в ответе остаётся.
