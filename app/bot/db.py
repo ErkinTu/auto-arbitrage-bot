@@ -70,6 +70,7 @@ from app.services.events import (
     log_event,
 )
 from app.services.filter_brands import pack_brand_ids, unpack_brand_ids
+from app.services.filter_models import filter_model_pairs, group_models_by_brand
 from app.services.filter_presets import base_preset, find_preset, load_brand_groups
 from app.services import lifetime
 from app.services.plans import TIER_FULL, effective_tier, find_plan
@@ -161,6 +162,16 @@ class ModelDTO:
 
 
 @dataclass(slots=True)
+class FilterModelDTO:
+    """Выбранная модель фильтра с маркой — для панели, подписи и сайта."""
+
+    brand_id: int
+    id: int
+    name: str
+    brand_name: str
+
+
+@dataclass(slots=True)
 class FilterDTO:
     id: int
     brand_name: str | None  # None = любая марка
@@ -174,6 +185,8 @@ class FilterDTO:
     skip_foreign: bool
     region: str | None
     brand_group: str | None = None
+    price_min_usd: float | None = None
+    below_market_min_usd: int | None = None
     max_age_years: int | None = None
     fuel_groups: str | None = None  # 'hybrid,electric'; None = все типы
     # id — для панели редактирования (предзаполнить выбор марки/модели).
@@ -186,6 +199,20 @@ class FilterDTO:
     brand_names: tuple[str, ...] = ()
     # Версия строки для сайта (защита от одновременной правки в боте и на сайте).
     updated_at: datetime | None = None
+    # Модели (задача 102): пары «марка → модель», у legacy — одна из car_model_id.
+    # Порядок — по марке, затем по имени модели.
+    models: tuple[FilterModelDTO, ...] = ()
+    car_model_ids: str | None = None
+
+    def models_by_brand(self) -> list[tuple[str, list[str]]]:
+        """(марка, её модели) в порядке марок фильтра — для `format_filter_line`."""
+        if self.brand_ids:
+            brands = list(zip(self.brand_ids, self.brand_names))
+        elif self.brand_id is not None:
+            brands = [(self.brand_id, self.brand_name or "")]
+        else:
+            brands = []
+        return group_models_by_brand(brands, [(m.brand_id, m.brand_name, m.name) for m in self.models])
 
 
 def _utcnow() -> datetime:
@@ -711,6 +738,26 @@ def list_models(brand_id: int) -> list[ModelDTO]:
         return [ModelDTO(id=model.id, name=model.name) for model in models]
 
 
+@dataclass(slots=True)
+class CatalogModelDTO:
+    brand_id: int
+    id: int
+    name: str
+
+
+def list_catalog_models() -> list[CatalogModelDTO]:
+    """Все модели марок бота — для поиска текстом в панели фильтра (задача 102 п.4)."""
+    allowed = get_settings().allowed_brand_list
+    with SessionLocal() as session:
+        rows = session.execute(
+            select(CarModel.brand_id, CarModel.id, CarModel.name)
+            .join(Brand, Brand.id == CarModel.brand_id)
+            .where(Brand.name.in_(allowed))
+            .order_by(CarModel.name)
+        ).all()
+        return [CatalogModelDTO(brand_id=row[0], id=row[1], name=row[2]) for row in rows]
+
+
 def _filter_signature(user_filter: UserFilter) -> tuple:
     """Значимые поля фильтра — для сравнения «это тот же самый фильтр».
 
@@ -731,7 +778,29 @@ def _filter_signature(user_filter: UserFilter) -> tuple:
         user_filter.max_age_years,
         user_filter.fuel_groups,
         user_filter.brand_ids,
+        float(user_filter.price_min_usd) if user_filter.price_min_usd is not None else None,
+        user_filter.below_market_min_usd,
+        user_filter.car_model_ids,
     )
+
+
+def _filter_models(session, user_filter: UserFilter) -> tuple[FilterModelDTO, ...]:
+    pairs = filter_model_pairs(user_filter)
+    if not pairs:
+        return ()
+    rows = session.execute(
+        select(CarModel.id, CarModel.name, CarModel.brand_id, Brand.name)
+        .join(Brand, Brand.id == CarModel.brand_id)
+        .where(CarModel.id.in_({model_id for _, model_id in pairs}))
+    ).all()
+    found = {row[0]: row for row in rows}
+    models = [
+        FilterModelDTO(brand_id=row[2], id=row[0], name=row[1], brand_name=row[3])
+        for _, model_id in pairs
+        if (row := found.get(model_id)) is not None
+    ]
+    models.sort(key=lambda m: (m.brand_name.lower(), m.name.lower()))
+    return tuple(models)
 
 
 def _filter_dto(session, user_filter: UserFilter) -> FilterDTO:
@@ -745,6 +814,7 @@ def _filter_dto(session, user_filter: UserFilter) -> FilterDTO:
         else []
     )
     model = session.get(CarModel, user_filter.car_model_id) if user_filter.car_model_id else None
+    models = _filter_models(session, user_filter)
     return FilterDTO(
         id=user_filter.id,
         brand_name=brand.name if brand else None,
@@ -755,6 +825,10 @@ def _filter_dto(session, user_filter: UserFilter) -> FilterDTO:
         price_max_usd=float(user_filter.price_max_usd)
         if user_filter.price_max_usd is not None
         else None,
+        price_min_usd=float(user_filter.price_min_usd)
+        if user_filter.price_min_usd is not None
+        else None,
+        below_market_min_usd=user_filter.below_market_min_usd,
         below_market_only=user_filter.below_market_only,
         below_market_percent=user_filter.below_market_percent,
         skip_foreign=user_filter.skip_foreign,
@@ -767,6 +841,8 @@ def _filter_dto(session, user_filter: UserFilter) -> FilterDTO:
         brand_ids=tuple(row.id for row in brand_rows),
         brand_names=tuple(row.name for row in brand_rows),
         updated_at=user_filter.updated_at,
+        models=models,
+        car_model_ids=user_filter.car_model_ids,
     )
 
 
@@ -837,6 +913,9 @@ def create_filter(
     max_age_years: int | None = None,
     fuel_groups: str | None = None,
     brand_ids: str | None = None,
+    price_min_usd: float | None = None,
+    below_market_min_usd: int | None = None,
+    car_model_ids: str | None = None,
 ) -> FilterDTO:
     with SessionLocal() as session:
         user = session.scalar(select(BotUser).where(BotUser.telegram_id == telegram_id))
@@ -864,6 +943,9 @@ def create_filter(
                 max_age_years,
                 fuel_groups,
                 brand_ids,
+                float(price_min_usd) if price_min_usd is not None else None,
+                below_market_min_usd,
+                car_model_ids,
             ),
         )
         user_filter = UserFilter(
@@ -882,6 +964,9 @@ def create_filter(
             max_age_years=max_age_years,
             fuel_groups=fuel_groups,
             brand_ids=brand_ids,
+            price_min_usd=Decimal(str(price_min_usd)) if price_min_usd is not None else None,
+            below_market_min_usd=below_market_min_usd,
+            car_model_ids=car_model_ids,
         )
         session.add(user_filter)
         session.commit()
@@ -930,6 +1015,9 @@ def update_filter(
     max_age_years: int | None = None,
     fuel_groups: str | None = None,
     brand_ids: str | None = None,
+    price_min_usd: float | None = None,
+    below_market_min_usd: int | None = None,
+    car_model_ids: str | None = None,
     expected_updated_at: datetime | None = None,
 ) -> FilterDTO:
     """Правка готового фильтра (панель, /edit_filter) — UPDATE той же строки.
@@ -976,6 +1064,9 @@ def update_filter(
                 max_age_years,
                 fuel_groups,
                 brand_ids,
+                float(price_min_usd) if price_min_usd is not None else None,
+                below_market_min_usd,
+                car_model_ids,
             ),
             exclude_id=user_filter.id,
         )
@@ -993,6 +1084,11 @@ def update_filter(
         user_filter.max_age_years = max_age_years
         user_filter.fuel_groups = fuel_groups
         user_filter.brand_ids = brand_ids
+        user_filter.price_min_usd = (
+            Decimal(str(price_min_usd)) if price_min_usd is not None else None
+        )
+        user_filter.below_market_min_usd = below_market_min_usd
+        user_filter.car_model_ids = car_model_ids
         session.commit()
         return _filter_dto(session, user_filter)
 

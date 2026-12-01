@@ -144,6 +144,7 @@ from app.core.config import get_settings
 from app.services.phones import whatsapp_url
 from app.services.blocklist import MAX_BLOCKS_PER_USER
 from app.services.filter_brands import MAX_FILTER_BRANDS
+from app.services.filter_models import MAX_FILTER_MODELS
 from app.services.filter_presets import base_preset, find_preset
 from app.services.finik import init_payment
 from app.services.plans import find_plan
@@ -727,6 +728,8 @@ def _filter_summary(item: db.FilterDTO) -> str:
         year_to=item.year_to,
         mileage_max_km=item.mileage_max_km,
         price_max_usd=item.price_max_usd,
+        price_min_usd=item.price_min_usd,
+        below_market_min_usd=item.below_market_min_usd,
         below_market_only=item.below_market_only,
         below_market_percent=item.below_market_percent,
         skip_foreign=item.skip_foreign,
@@ -735,6 +738,7 @@ def _filter_summary(item: db.FilterDTO) -> str:
         max_age_years=item.max_age_years,
         fuel_groups=item.fuel_groups,
         brand_names=item.brand_names,
+        models_by_brand=item.models_by_brand(),
     )
 
 
@@ -752,7 +756,7 @@ def _priority_level(item: db.FilterDTO) -> int:
     """Уровень фильтра — зеркало `matching.filter_priority`, но по DTO."""
     if item.below_market_only:
         return PRIORITY_BELOW_MARKET
-    if item.brand_name is not None or item.model_name is not None or item.brand_group or item.brand_ids:
+    if item.brand_name is not None or item.model_name is not None or item.brand_group or item.brand_ids or item.models:
         return PRIORITY_SPECIFIC
     return PRIORITY_ALL_CARS
 
@@ -1463,8 +1467,8 @@ async def _panel_markup(data: dict) -> tuple[str, object]:
     brands = models = ()
     if step == fp.STEP_BRAND:
         brands = await asyncio.to_thread(db.list_brands)
-    elif step == fp.STEP_MODEL and draft.get("brand_id"):
-        models = await asyncio.to_thread(db.list_models, draft["brand_id"])
+    elif step == fp.STEP_MODEL and fp.current_model_brand(draft) is not None:
+        models = await asyncio.to_thread(db.list_models, fp.current_model_brand(draft))
     text = fp.render_text(draft, step, editing=editing, notice=data.get("notice"))
     markup = fp.render_keyboard(
         draft,
@@ -1610,24 +1614,32 @@ async def cb_panel(query: CallbackQuery, callback_data: fp.PanelCB, state: FSMCo
                 show_alert=True,
             )
             return
-        draft, advance = fp.apply_choice(data["draft"], action, value, brands)
+        if fp.model_limit_reached(data["draft"], action, value):
+            await query.answer(
+                f"В одном фильтре - до {MAX_FILTER_MODELS} моделей. Снимите лишнюю.", show_alert=True
+            )
+            return
+        models = ()
+        current = fp.current_model_brand(data["draft"])
+        if action == "model" and value not in ("", "0") and current is not None:
+            models = await asyncio.to_thread(db.list_models, current)
+        draft, advance = fp.apply_choice(data["draft"], action, value, brands, models)
         if action == "brand" and value not in ("", "0") and draft is data["draft"]:
             await query.answer("Такой марки больше нет", show_alert=True)
             return
-        if action in ("brand", "group"):
+        if action == "model" and value not in ("", "0") and draft is data["draft"]:
+            await query.answer("Такой модели нет", show_alert=True)
+            return
+        if action in ("brand", "group", "mbrand"):
             updates["model_page"] = 0
-        if action == "model" and draft.get("car_model_id"):
-            models = await asyncio.to_thread(db.list_models, draft.get("brand_id") or 0)
-            model = next((m for m in models if m.id == draft["car_model_id"]), None)
-            if model is None:
-                await query.answer("Такой модели нет", show_alert=True)
-                return
-            draft["model_name"] = model.name
+        if action == "mbrand":
+            # «модели ▸» нажимают и на шаге марок — открываем шаг моделей.
+            updates["step"] = fp.STEP_MODEL
         updates["draft"] = draft
         if advance:
             step = data["step"]
-            # «Все марки» и группа марок — модель выбирать не из чего, сразу к годам.
-            if action in ("brand", "group", "bdone") and not draft.get("brand_id"):
+            # «Все марки» — модель выбирать не из чего, сразу к годам.
+            if action in ("brand", "group", "bdone") and not fp.draft_brand_ids(draft):
                 step = fp.STEP_MODEL
             updates["step"] = fp.next_step(step)
     await state.update_data(**updates)
@@ -1680,10 +1692,19 @@ async def panel_text(message: Message, state: FSMContext) -> None:
     нет прав) — тогда просто оставляем.
     """
     data = await state.get_data()
-    draft, notice = fp.apply_text(data["draft"], data["step"], message.text)
+    brands = catalog = ()
+    if data["step"] in (fp.STEP_BRAND, fp.STEP_MODEL):
+        # Поиск марки/модели текстом (задача 102 п.4).
+        brands = await asyncio.to_thread(db.list_brands)
+        catalog = await asyncio.to_thread(db.list_catalog_models)
+    draft, notice = fp.apply_text(data["draft"], data["step"], message.text, brands=brands, catalog=catalog)
     updates = {"draft": draft, "notice": notice}
     if notice is None:
         updates["step"] = fp.next_step(data["step"])
+    elif len(draft.get("models") or ()) > len(data["draft"].get("models") or ()):
+        # Нашли модель — показываем модели её марки (там она уже отмечена).
+        updates["step"] = fp.STEP_MODEL
+        updates["model_page"] = 0
     await state.update_data(**updates)
     with suppress(TelegramAPIError):
         await message.delete()

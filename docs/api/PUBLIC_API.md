@@ -145,16 +145,25 @@ null — выключено (`PUBLIC_ID_ALPHABET` пуст). Ручки `/listin
 
 | Ручка | Кто | Назначение |
 |---|---|---|
-| `GET /me/filters` | вошедший | `items`, `used`/`limit` (общий с ботом), `can_edit`, `max_brands`, `market_percents`, `regions` |
+| `GET /me/filters` | вошедший | `items`, `used`/`limit` (общий с ботом), `can_edit`, `max_brands`, `max_models`, `market_percents`, `regions` |
 | `POST /me/filters` | subscriber | создать; 409 `limit` / `duplicate`, 422 `invalid` + `field` |
 | `PUT /me/filters/{id}` | subscriber | правка той же строки; тело + `updated_at` виденной версии → 409 `stale`, если правили в боте |
 | `DELETE /me/filters/{id}` | вошедший | удалить (и без подписки — освободить слот) |
 | `POST /me/filters/preview` | вошедший | «за 7 дней прислал бы N»: `total`, `per_day_avg`, `by_day[7]`, `without_market`, `samples` (≤ 6 `PublicListing`); лимит heavy, кэш 5 мин. Без подписки — `samples: []`, `limited: true`, `free_left`, не больше 30 в сутки (429 `preview_limit`) |
 
-Тело: `brand_ids` (≤ 10; при 2+ — без модели), `model_id` (только при одной марке),
-`year_from`/`year_to` или `max_age_years`, `mileage_max_km`, `price_max_usd`,
-`below_market_percent` (5/10/15/20, null — без «ниже рынка»), `region` (коды бота,
-null — «Все авто»), `fuel_groups`. Ошибки — `detail: {code, message, …}`, `message`
+Тело: `brand_ids` (≤ 10), `model_ids` (≤ 10, только модели выбранных марок; 422 `field=model_ids`),
+`year_from`/`year_to` или `max_age_years`, `mileage_max_km`, `price_min_usd`/`price_max_usd`
+(перевёрнутые меняются местами, «от = до» — 422), `below_market_percent` (5/10/15/20, null — без
+«ниже рынка») и `below_market_min_usd` (выгода в $, только вместе с процентом), `region` (коды бота,
+null — «Все авто»), `fuel_groups`.
+
+**Модели (задача 102, 01.12.2026, ветка `feature/push-multi-model`, не выкачено)** привязаны к своей
+марке: у марки, для которой выбраны модели, приходят только они, марка без выбранных моделей — любая
+(«Toyota Camry, Corolla + Lexus любой»). Прежнее поле тела `model_id` принимается (старые вкладки)
+и добавляется к `model_ids`. В ответе — `models: [{id, name, brand_id}]` (по марке, затем по имени);
+прежние `model_id`/`model_name` заполнены, только когда марка одна и модель одна. Хранение — пары
+«марка:модель» в `user_filters.car_model_ids`; одна марка + одна модель пишется по-старому в
+`car_model_id` (строки текущих подписчиков не меняются, бэкфилла нет), см. `services/filter_models.py`. Ошибки — `detail: {code, message, …}`, `message`
 показывать человеку как есть. Изменения — только со своего `Origin` и не чаще
 паузы 5 с / 30 в час на человека (429 `too_often`, `retry_after`, заголовок `Retry-After`).
 

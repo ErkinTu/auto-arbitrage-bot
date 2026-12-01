@@ -33,6 +33,7 @@ from app.core.config import get_settings
 from app.models import BotUser, Brand, CarModel, Listing, ListingStatusHistory, UserFilter
 from app.services.blocklist import load_block_sets
 from app.services.filter_brands import MAX_FILTER_BRANDS, pack_brand_ids
+from app.services.filter_models import MAX_FILTER_MODELS, model_fields
 from app.services.filter_presets import load_brand_groups, min_year_for_age
 from app.services.fuel import FUEL_GROUPS, pack_fuel_groups
 from app.services.normalizer import MIN_PLAUSIBLE_PRICE_USD
@@ -44,6 +45,7 @@ from app.services.regions import REGION_LABELS
 MIN_YEAR = 1950
 MAX_MILEAGE_KM = 1_500_000
 MAX_PRICE_USD = 5_000_000
+MAX_DEAL_USD = 100_000  # выгода к рынку в $ — разумный потолок ввода
 MAX_AGE_YEARS = 30
 # Пороги «ниже рынка»: кнопки бота (5/10/20) + 15 из пресетов. Другие проценты
 # бот отрисовал бы, но выбрать их в его панели нельзя — держим один набор.
@@ -65,13 +67,16 @@ class PushFilterSpec:
     """Проверенный фильтр уведомлений в терминах `user_filters`."""
 
     brand_ids: tuple[int, ...] = ()
-    model_id: int | None = None
+    # Модели — пары (марка, модель), задача 102; модели только выбранных марок.
+    model_pairs: tuple[tuple[int, int], ...] = ()
     year_from: int | None = None
     year_to: int | None = None
     max_age_years: int | None = None
     mileage_max_km: int | None = None
     price_max_usd: int | None = None
+    price_min_usd: int | None = None  # цена «от» (задача 95)
     below_market_percent: int | None = None  # None — без «ниже рынка»
+    below_market_min_usd: int | None = None  # выгода в $ к «ниже рынка» (задача 95)
     region: str | None = None  # None — «Все авто»
     fuel_groups: tuple[str, ...] = field(default_factory=tuple)
 
@@ -81,14 +86,16 @@ class PushFilterSpec:
         return {
             "brand_id": single,
             "brand_ids": pack_brand_ids(self.brand_ids),
-            "car_model_id": self.model_id if single else None,
+            **model_fields(self.brand_ids, self.model_pairs),
             "year_from": self.year_from,
             "year_to": self.year_to,
             "max_age_years": self.max_age_years,
             "mileage_max_km": self.mileage_max_km,
             "price_max_usd": float(self.price_max_usd) if self.price_max_usd is not None else None,
+            "price_min_usd": float(self.price_min_usd) if self.price_min_usd is not None else None,
             "below_market_only": self.below_market_percent is not None,
             "below_market_percent": self.below_market_percent,
+            "below_market_min_usd": self.below_market_min_usd if self.below_market_percent is not None else None,
             "skip_foreign": False,
             "region": self.region,
             "brand_group": None,
@@ -99,9 +106,11 @@ class PushFilterSpec:
         """Несохранённая строка `user_filters` — для `matching.filter_matches`."""
         fields = self.db_fields()
         price = fields.pop("price_max_usd")
+        price_min = fields.pop("price_min_usd")
         return UserFilter(
             **fields,
             price_max_usd=Decimal(str(price)) if price is not None else None,
+            price_min_usd=Decimal(str(price_min)) if price_min is not None else None,
             enabled=True,
         )
 
@@ -120,7 +129,7 @@ def validate_spec(
     session: Session,
     *,
     brand_ids: list[int],
-    model_id: int | None,
+    model_ids: list[int],
     year_from: int | None,
     year_to: int | None,
     max_age_years: int | None,
@@ -129,6 +138,8 @@ def validate_spec(
     below_market_percent: int | None,
     region: str | None,
     fuel_groups: list[str],
+    price_min_usd: int | None = None,
+    below_market_min_usd: int | None = None,
 ) -> PushFilterSpec:
     """Ввод с сайта → `PushFilterSpec` или `SpecError` с понятным текстом."""
     brands = tuple(sorted(set(brand_ids)))
@@ -138,12 +149,19 @@ def validate_spec(
         unknown = set(brands) - allowed_brand_ids(session)
         if unknown:
             raise SpecError("brand_ids", "Такой марки нет в списке бота")
-    if model_id is not None:
-        if len(brands) != 1:
-            raise SpecError("model_id", "Модель выбирается только при одной марке")
-        model_brand = session.scalar(select(CarModel.brand_id).where(CarModel.id == model_id))
-        if model_brand != brands[0]:
-            raise SpecError("model_id", "Модель не этой марки")
+    models = sorted(set(model_ids))
+    pairs: tuple[tuple[int, int], ...] = ()
+    if models:
+        if not brands:
+            raise SpecError("model_ids", "Сначала выберите марку, потом модели")
+        if len(models) > MAX_FILTER_MODELS:
+            raise SpecError("model_ids", f"Не больше {MAX_FILTER_MODELS} моделей в одном фильтре")
+        model_brands = dict(
+            session.execute(select(CarModel.id, CarModel.brand_id).where(CarModel.id.in_(models))).all()
+        )
+        if any(model_brands.get(m) not in brands for m in models):
+            raise SpecError("model_ids", "Модель не из выбранных марок")
+        pairs = tuple(sorted((model_brands[m], m) for m in models))
 
     if max_age_years is not None and (year_from is not None or year_to is not None):
         raise SpecError("max_age_years", "Либо годы, либо «не старше N лет»")
@@ -159,8 +177,20 @@ def validate_spec(
         raise SpecError("mileage_max_km", "Пробег — до 1 500 000 км")
     if price_max_usd is not None and not 0 < price_max_usd <= MAX_PRICE_USD:
         raise SpecError("price_max_usd", "Цена — до $5 000 000")
+    if price_min_usd is not None and not 0 < price_min_usd <= MAX_PRICE_USD:
+        raise SpecError("price_min_usd", "Цена — до $5 000 000")
+    if price_min_usd is not None and price_max_usd is not None:
+        if price_min_usd == price_max_usd:
+            raise SpecError("price_min_usd", "Цена «от» должна быть меньше цены «до»")
+        if price_min_usd > price_max_usd:  # как бот: «15000-5000» = 5000–15000
+            price_min_usd, price_max_usd = price_max_usd, price_min_usd
     if below_market_percent is not None and below_market_percent not in MARKET_PERCENTS:
         raise SpecError("below_market_percent", "Порог «ниже рынка» — 5, 10, 15 или 20 %")
+    if below_market_min_usd is not None:
+        if below_market_percent is None:
+            raise SpecError("below_market_min_usd", "Выгода в $ — только вместе с «ниже рынка»")
+        if not 0 < below_market_min_usd <= MAX_DEAL_USD:
+            raise SpecError("below_market_min_usd", "Выгода — от $1 до $100 000")
     if region is not None and region not in REGION_LABELS:
         raise SpecError("region", "Неизвестный регион")
     unknown_fuel = set(fuel_groups) - set(FUEL_GROUPS)
@@ -171,13 +201,15 @@ def validate_spec(
 
     return PushFilterSpec(
         brand_ids=brands,
-        model_id=model_id if len(brands) == 1 else None,
+        model_pairs=pairs,
         year_from=year_from,
         year_to=year_to,
         max_age_years=max_age_years,
         mileage_max_km=mileage_max_km,
         price_max_usd=price_max_usd,
+        price_min_usd=price_min_usd,
         below_market_percent=below_market_percent,
+        below_market_min_usd=below_market_min_usd,
         region=region,
         fuel_groups=fuels,
     )
@@ -220,8 +252,16 @@ def _candidates(session: Session, spec: PushFilterSpec, since: datetime, now: da
     ]
     if spec.brand_ids:
         conditions.append(Listing.brand_id.in_(spec.brand_ids))
-    if spec.model_id is not None:
-        conditions.append(Listing.car_model_id == spec.model_id)
+    if spec.model_pairs:
+        # Марка с выбранными моделями — только они, остальные марки — любые
+        # (`filter_models.model_allows`; окончательно решает `filter_matches`).
+        with_models = {brand for brand, _ in spec.model_pairs}
+        conditions.append(
+            or_(
+                Listing.brand_id.not_in(with_models),
+                Listing.car_model_id.in_([model for _, model in spec.model_pairs]),
+            )
+        )
     if spec.year_from is not None:
         conditions.append(Listing.year >= spec.year_from)
     if spec.year_to is not None:
@@ -232,6 +272,8 @@ def _candidates(session: Session, spec: PushFilterSpec, since: datetime, now: da
         conditions.append(Listing.mileage_km <= spec.mileage_max_km)
     if spec.price_max_usd is not None:
         conditions.append(Listing.current_price_usd <= spec.price_max_usd)
+    if spec.price_min_usd is not None:
+        conditions.append(Listing.current_price_usd >= spec.price_min_usd)
     if spec.fuel_groups:
         conditions.append(Listing.fuel_group.in_(spec.fuel_groups))
 

@@ -581,9 +581,14 @@ class UserFilter(Base, TimestampMixin):
     year_to: Mapped[int | None] = mapped_column(Integer)
     mileage_max_km: Mapped[int | None] = mapped_column(Integer)
     price_max_usd: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    # Цена «от» (задача 95, просьба владельца 23.11.2026: не видеть машины за $1000).
+    price_min_usd: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
     below_market_only: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     # Порог «ниже рынка» в процентах (5/10/15/20); NULL = глобальный BOT_BELOW_AVG_FACTOR.
     below_market_percent: Mapped[int | None] = mapped_column(Integer)
+    # Выгода в $ (задача 95): «ниже рынка минимум на $X» вдобавок к проценту —
+    # −20 % от $1500 это $300, такие пуши шумят. Только вместе с «ниже рынка».
+    below_market_min_usd: Mapped[int | None] = mapped_column(Integer)
     # Пропускать зарубежные объявления (city = страна: Китай, США...) — там цены без растаможки.
     # Legacy: до региональных фильтров. Новые фильтры вместо этого задают region.
     skip_foreign: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -596,6 +601,10 @@ class UserFilter(Base, TimestampMixin):
     # Несколько марок (10.11.2026): id через запятую по возрастанию, только при
     # двух и более — одна марка живёт в brand_id (services/filter_brands.py).
     brand_ids: Mapped[str | None] = mapped_column(String(255))
+    # Несколько моделей (задача 102, 01.12.2026): пары «марка:модель» через
+    # запятую. Одна марка + одна модель — по-прежнему car_model_id, здесь NULL
+    # (services/filter_models.py).
+    car_model_ids: Mapped[str | None] = mapped_column(String(255))
     # «Не старше N лет» — год считается при матчинге, поэтому не устаревает,
     # в отличие от year_from. NULL = без ограничения.
     max_age_years: Mapped[int | None] = mapped_column(Integer)

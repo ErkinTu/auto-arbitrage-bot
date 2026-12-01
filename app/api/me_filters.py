@@ -34,6 +34,7 @@ from app.models import BotUser
 from app.schemas import PushFilter, PushFilterIn, PushFilterPreview, PushFilters, PushFilterUpdate
 from app.services import push_filters as pf
 from app.services.filter_brands import MAX_FILTER_BRANDS
+from app.services.filter_models import MAX_FILTER_MODELS
 from app.services.regions import REGION_CHOICES
 from app.services.access_matrix import can, limit_of
 from app.services.site_auth import Viewer
@@ -117,6 +118,8 @@ def _summary(item: bot_db.FilterDTO) -> str:
         year_to=item.year_to,
         mileage_max_km=item.mileage_max_km,
         price_max_usd=item.price_max_usd,
+        price_min_usd=item.price_min_usd,
+        below_market_min_usd=item.below_market_min_usd,
         below_market_only=item.below_market_only,
         below_market_percent=item.below_market_percent,
         skip_foreign=item.skip_foreign,
@@ -124,6 +127,7 @@ def _summary(item: bot_db.FilterDTO) -> str:
         brand_group=item.brand_group,
         max_age_years=item.max_age_years,
         fuel_groups=item.fuel_groups,
+        models_by_brand=item.models_by_brand(),
     )
 
 
@@ -139,6 +143,7 @@ def _serialize(item: bot_db.FilterDTO, telegram_id: int) -> dict:
         "id": item.id,
         "summary": _summary(item),
         "brands": brands,
+        "models": [{"id": m.id, "name": m.name, "brand_id": m.brand_id} for m in item.models],
         "model_id": item.car_model_id if len(brands) == 1 else None,
         "model_name": item.model_name if len(brands) == 1 else None,
         "year_from": item.year_from,
@@ -146,7 +151,9 @@ def _serialize(item: bot_db.FilterDTO, telegram_id: int) -> dict:
         "max_age_years": item.max_age_years,
         "mileage_max_km": item.mileage_max_km,
         "price_max_usd": round(item.price_max_usd) if item.price_max_usd is not None else None,
+        "price_min_usd": round(item.price_min_usd) if item.price_min_usd is not None else None,
         "below_market_percent": item.below_market_percent if item.below_market_only else None,
+        "below_market_min_usd": item.below_market_min_usd if item.below_market_only else None,
         "region": item.region,
         "fuel_groups": [g for g in (item.fuel_groups or "").split(",") if g],
         "legacy": (item.below_market_only and item.below_market_percent is None)
@@ -163,12 +170,15 @@ def _spec(session: Session, payload: PushFilterIn) -> pf.PushFilterSpec:
         return pf.validate_spec(
             session,
             brand_ids=payload.brand_ids,
-            model_id=payload.model_id,
+            # Старая вкладка сайта шлёт одну `model_id` — это та же модель в списке.
+            model_ids=[*payload.model_ids, *([payload.model_id] if payload.model_id else [])],
             year_from=payload.year_from,
             year_to=payload.year_to,
             max_age_years=payload.max_age_years,
             mileage_max_km=payload.mileage_max_km,
             price_max_usd=payload.price_max_usd,
+            price_min_usd=payload.price_min_usd,
+            below_market_min_usd=payload.below_market_min_usd,
             below_market_percent=payload.below_market_percent,
             region=payload.region,
             fuel_groups=list(payload.fuel_groups),
@@ -204,6 +214,7 @@ def list_filters(viewer: Annotated[Viewer, Depends(_can_view)]) -> dict:
         "limit": quota.limit,
         "can_edit": can(viewer.role, "push_filters.edit"),
         "max_brands": MAX_FILTER_BRANDS,
+        "max_models": MAX_FILTER_MODELS,
         "brands": [{"id": b.id, "name": b.name} for b in bot_db.list_brands()],
         "market_percents": list(pf.MARKET_PERCENTS),
         "regions": [{"value": value, "label": label} for value, label in REGION_CHOICES],
