@@ -108,7 +108,7 @@ def sync_source(source_name: str) -> None:
             if source_name == MASHINA and settings.mashina_fuel_fresh_pages > 0:
                 _label_fresh_mashina_fuel(session, parser, source.id, settings.mashina_fuel_fresh_pages)
             if source_name == MASHINA and settings.mashina_ups_fresh_pages > 0:
-                _refresh_mashina_ups(session, parser, source.id, settings.mashina_ups_fresh_pages)
+                _refresh_mashina_ups(session, parser, source.id, _ups_pages(settings))
             if source_name == MASHINA and settings.mashina_drive_fresh_pages > 0:
                 _label_fresh_mashina_drive(session, parser, source.id, settings.mashina_drive_fresh_pages)
             if source_name == MASHINA and settings.mashina_customs_fresh_pages > 0:
@@ -161,11 +161,30 @@ def _label_fresh_mashina_fuel(session, parser, source_id: int, pages: int) -> No
         logger.exception("mashina fuel labeling (fresh) failed")
 
 
+# Когда последний раз «ups» прошёл без ошибки (time.monotonic); None — с запуска
+# процесса ещё ни разу. Пишет только поток mashina, он у источника один.
+_ups_last_ok: float | None = None
+
+
+def _ups_pages(settings, now: float | None = None) -> int:
+    """Сколько страниц «ups» брать в этом цикле: после старта бота, ночной паузы
+    или неудачной досверки (перерыв дольше двух циклов) — догоняющий объём
+    `mashina_ups_catchup_pages`, иначе обычный `mashina_ups_fresh_pages`."""
+    now = time.monotonic() if now is None else now
+    gap = 2 * settings.bot_fresh_interval_minutes * 60
+    if _ups_last_ok is None or now - _ups_last_ok > gap:
+        return max(settings.mashina_ups_fresh_pages, settings.mashina_ups_catchup_pages)
+    return settings.mashina_ups_fresh_pages
+
+
 def _refresh_mashina_ups(session, parser, source_id: int, pages: int) -> None:
     """Дата «Обновлено» поднятым старым объявлениям mashina (services/source_dates.py).
     Пушей не касается; ошибка — не повод ронять обход."""
+    global _ups_last_ok
     try:
         report = refresh_mashina_ups(session, parser, source_id, pages=pages)
+        if not report.failed:
+            _ups_last_ok = time.monotonic()
         logger.info(
             "mashina ups (fresh): requests=%s seen=%s known=%s updated=%s failed=%s",
             report.requests,

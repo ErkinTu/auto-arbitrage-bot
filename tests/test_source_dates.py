@@ -14,7 +14,7 @@ from app.db.base import Base
 from app.models import Listing, Source
 from app.parsers.base import FetchPage
 from app.services.normalizer import normalize_lalafo_listing, normalize_mashina_listing
-from app.services.public_feed import FeedFilter, feed_page
+from app.services.public_feed import CursorError, FeedFilter, feed_page
 from app.services.source_dates import (
     backfill_source_updated_at,
     refresh_mashina_ups,
@@ -148,6 +148,88 @@ def test_fresh_cursor_pages_by_update_date(db) -> None:  # noqa: F811
     assert seen == [item.id for item in expected]
 
 
+def test_sync_never_moves_update_date_back_or_clears_it() -> None:
+    session = _lalafo_session()
+    source, target = _setup(session)
+    feed = _feed_item(101, 395000, "KGS")
+    detail = _detail_item(101, 395000, "KGS")
+    run_sync(
+        session,
+        FakeLalafoParser(feed=[feed], details={101: detail}, usd_rate_kgs=Decimal("87.45")),
+        source,
+        target,
+        mode="fresh",
+    )
+    listing = session.scalar(select(Listing).where(Listing.external_id == "101"))
+    # Досверка (валидатор карточек) уже взяла дату новее, чем отдаст лента.
+    later = datetime.fromtimestamp(feed["updated_time"] + 5 * 86400, timezone.utc)
+    listing.source_updated_at = later
+    session.commit()
+
+    run_sync(
+        session,
+        FakeLalafoParser(feed=[feed], details={101: detail}, usd_rate_kgs=Decimal("87.45")),
+        source,
+        target,
+        mode="fresh",
+    )
+    session.refresh(listing)
+    assert _aware(listing.source_updated_at) == later
+
+    # Элемент вовсе без дат известную дату не обнуляет.
+    for raw in (feed, detail):
+        raw.pop("created_time")
+        raw.pop("updated_time")
+    run_sync(
+        session,
+        FakeLalafoParser(feed=[feed], details={101: detail}, usd_rate_kgs=Decimal("87.45")),
+        source,
+        target,
+        mode="fresh",
+    )
+    session.refresh(listing)
+    assert _aware(listing.source_updated_at) == later
+
+
+def test_new_24h_sorts_fresh_by_first_seen_with_own_cursor(db) -> None:  # noqa: F811
+    Factory, ids = db
+    now = _now()
+    with Factory() as s:
+        rows = []
+        for n in range(5):
+            # Получены в последние часы, а даты источника — в обратном порядке
+            # (самое давнее на источнике получено последним, как после full-scan).
+            rows.append(
+                _listing(
+                    s,
+                    ids,
+                    first_seen_at=now - timedelta(hours=n + 1),
+                    source_updated_at=now - timedelta(days=40 - n),
+                )
+            )
+        # Старше суток — фильтр не пускает, сколько бы его ни поднимали.
+        _listing(s, ids, first_seen_at=now - timedelta(days=3), source_updated_at=now)
+
+        flt = FeedFilter(new_24h=True)
+        seen: list[int] = []
+        cursor = None
+        while True:
+            page = feed_page(s, flt, limit=2, cursor=cursor)
+            seen += [i["id"] for i in page["items"]]
+            cursor = page["next_cursor"]
+            if not cursor:
+                break
+        assert seen == [row.id for row in rows]
+
+        # Курсоры двух режимов не взаимозаменяемы: ключи разные.
+        fresh_cursor = feed_page(s, FeedFilter(), limit=1)["next_cursor"]
+        seen_cursor = feed_page(s, flt, limit=1)["next_cursor"]
+        with pytest.raises(CursorError):
+            feed_page(s, flt, limit=1, cursor=fresh_cursor)
+        with pytest.raises(CursorError):
+            feed_page(s, FeedFilter(), limit=1, cursor=seen_cursor)
+
+
 # --- досверки вне обхода -------------------------------------------------------
 
 
@@ -218,6 +300,32 @@ def test_refresh_mashina_ups_survives_source_error() -> None:
     session, source = _mashina_session()
     report = refresh_mashina_ups(session, FakeUpsParser([], fail=True), source.id)
     assert report.failed is True and report.requests == 0
+
+
+def test_ups_catchup_pages_after_start_pause_or_failure(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from app.bot import poller
+
+    settings = SimpleNamespace(
+        mashina_ups_fresh_pages=1, mashina_ups_catchup_pages=5, bot_fresh_interval_minutes=10
+    )
+    monkeypatch.setattr(poller, "_ups_last_ok", None)
+    assert poller._ups_pages(settings, now=1000.0) == 5  # старт процесса
+    monkeypatch.setattr(poller, "_ups_last_ok", 1000.0)
+    assert poller._ups_pages(settings, now=1000.0 + 11 * 60) == 1  # следующий цикл
+    assert poller._ups_pages(settings, now=1000.0 + 8 * 3600) == 5  # после ночи
+
+    # Удачная досверка отмечает время, неудачная — нет (следующий цикл догоняет).
+    session, source = _mashina_session()
+    monkeypatch.setattr(poller, "_ups_last_ok", None)
+    poller._refresh_mashina_ups(session, FakeUpsParser([], fail=True), source.id, 5)
+    assert poller._ups_last_ok is None
+    parser = FakeUpsParser([])
+    poller._refresh_mashina_ups(session, parser, source.id, 5)
+    assert poller._ups_last_ok is not None
+    assert poller._ups_pages(settings) == 1
+    assert parser.calls == [1]
 
 
 class DatedCardParser(FakeCardParser):

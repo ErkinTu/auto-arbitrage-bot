@@ -112,22 +112,36 @@ def _now() -> datetime:
 # --- курсор -----------------------------------------------------------------
 
 
-def encode_cursor(sort: Sort, listing: Listing) -> str:
-    key = (
-        source_dates.fresh_value(listing).isoformat()
-        if sort == "fresh"
-        else str(listing.current_price_usd)
-    )
-    raw = f"{sort}|{key}|{listing.id}"
+def fresh_by_seen(flt: FeedFilter) -> bool:
+    """«Свежие» под фильтром «Новые за 24 ч» — по дате получения, а не обновления.
+
+    Фильтр отбирает по `first_seen_at`: сортировка по нему же берёт границу
+    диапазона из `ix_listing_feed_fresh` (выражение `COALESCE` её не даёт — узкий
+    фильтр прошёл бы весь индекс), и в выдаче нет «новых» с датой «обновлено 40 дн.
+    назад» (объявление давнее, а нашли его сегодня). Сайт в этом режиме подписывает
+    карточки «получено N назад»."""
+    return flt.new_24h
+
+
+def _cursor_kind(sort: Sort, by_seen: bool) -> str:
+    return "fresh-seen" if sort == "fresh" and by_seen else sort
+
+
+def encode_cursor(sort: Sort, listing: Listing, *, by_seen: bool = False) -> str:
+    if sort == "fresh":
+        key = (listing.first_seen_at if by_seen else source_dates.fresh_value(listing)).isoformat()
+    else:
+        key = str(listing.current_price_usd)
+    raw = f"{_cursor_kind(sort, by_seen)}|{key}|{listing.id}"
     return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
 
 
-def decode_cursor(sort: Sort, cursor: str) -> tuple[object, int]:
+def decode_cursor(sort: Sort, cursor: str, *, by_seen: bool = False) -> tuple[object, int]:
     try:
         padded = cursor + "=" * (-len(cursor) % 4)
         raw = base64.urlsafe_b64decode(padded.encode()).decode()
         kind, key, listing_id = raw.split("|")
-        if kind != sort:
+        if kind != _cursor_kind(sort, by_seen):
             raise CursorError("cursor belongs to another sort")
         value: object = datetime.fromisoformat(key) if sort == "fresh" else Decimal(key)
         return value, int(listing_id)
@@ -237,8 +251,11 @@ def _base_query(flt: FeedFilter, *, now: datetime) -> Select:
     return select(Listing).where(*conditions)
 
 
-def _order(query: Select, sort: Sort, cursor: str | None) -> Select:
-    if sort == "fresh":
+def _order(query: Select, sort: Sort, cursor: str | None, *, by_seen: bool = False) -> Select:
+    if sort == "fresh" and by_seen:
+        # «Новые за 24 ч» (`fresh_by_seen`): по дате получения, индекс `ix_listing_feed_fresh`.
+        column, descending = Listing.first_seen_at, True
+    elif sort == "fresh":
         # Дата обновления у продавца, без неё — дата получения (задача 99);
         # индекс `ix_listing_feed_updated` — по этому же выражению.
         column, descending = source_dates.fresh_key(), True
@@ -247,7 +264,7 @@ def _order(query: Select, sort: Sort, cursor: str | None) -> Select:
     else:
         column, descending = Listing.current_price_usd, True
     if cursor:
-        value, last_id = decode_cursor(sort, cursor)
+        value, last_id = decode_cursor(sort, cursor, by_seen=by_seen)
         if descending:
             query = query.where(or_(column < value, and_(column == value, Listing.id < last_id)))
         else:
@@ -739,13 +756,14 @@ def feed_page(
             return _similar_page(session, base, flt, ref, limit=limit, cursor=cursor, now=now)
         sort, cursor = "fresh", None  # не на что равняться — обычная лента с начала
 
+    by_seen = fresh_by_seen(flt)
     if flt.deal == "any":
-        rows = list(session.scalars(_order(base, sort, cursor).limit(limit + 1)).all())
+        rows = list(session.scalars(_order(base, sort, cursor, by_seen=by_seen).limit(limit + 1)).all())
         has_more = len(rows) > limit
         rows = rows[:limit]
         items = _enrich(session, rows, now)
         if has_more and rows:
-            next_cursor = encode_cursor(sort, rows[-1])
+            next_cursor = encode_cursor(sort, rows[-1], by_seen=by_seen)
         return {"items": items, "next_cursor": next_cursor}
 
     # Фильтр по оценке: добираем пачками, пока не наберём страницу или потолок.
@@ -754,7 +772,7 @@ def feed_page(
     last_row = None
     exhausted = False
     while len(items) < limit and scanned < _DEAL_SCAN_MAX:
-        rows = list(session.scalars(_order(base, sort, scan_cursor).limit(_DEAL_SCAN_BATCH)).all())
+        rows = list(session.scalars(_order(base, sort, scan_cursor, by_seen=by_seen).limit(_DEAL_SCAN_BATCH)).all())
         if not rows:
             exhausted = True
             break
@@ -765,12 +783,12 @@ def feed_page(
                 items.append(item)
                 if len(items) == limit:
                     break
-        scan_cursor = encode_cursor(sort, last_row)
+        scan_cursor = encode_cursor(sort, last_row, by_seen=by_seen)
         if len(rows) < _DEAL_SCAN_BATCH and len(items) < limit:
             exhausted = True
             break
     if not exhausted and last_row is not None:
-        next_cursor = encode_cursor(sort, last_row)
+        next_cursor = encode_cursor(sort, last_row, by_seen=by_seen)
     return {"items": items, "next_cursor": next_cursor}
 
 
@@ -792,7 +810,7 @@ def feed_count(session: Session, flt: FeedFilter) -> dict:
     if flt.deal == "any" or total == 0:
         return {"count": total, "approximate": False, "updated_at": updated_at}
     rows = list(
-        session.scalars(_order(base, "fresh", None).limit(min(total, _DEAL_COUNT_SAMPLE))).all()
+        session.scalars(_order(base, "fresh", None, by_seen=fresh_by_seen(flt)).limit(min(total, _DEAL_COUNT_SAMPLE))).all()
     )
     matched = sum(1 for item in _enrich(session, rows, now) if _deal_ok(item, flt.deal))
     if total <= _DEAL_COUNT_SAMPLE:
