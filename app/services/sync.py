@@ -107,7 +107,10 @@ def _set_current_fields(listing: Listing, item: NormalizedListing) -> None:
     listing.source_created_at = item.source_created_at
     listing.source_upped_at = item.source_upped_at
     # Вне payload_hash: выводится из двух строк выше (services/source_dates.py).
-    listing.source_updated_at = seller_updated_at(item.source_created_at, item.source_upped_at)
+    # Только вперёд: досверки (валидатор lalafo, «ups» mashina) могли уже взять
+    # дату новее, а элемент без дат не обнуляет известную — иначе карточка прыгала
+    # бы в «Свежих» и курсор ленты давал бы дубли.
+    move_forward(listing, seller_updated_at(item.source_created_at, item.source_upped_at))
     listing.payload_hash = item.payload_hash
     listing.last_seen_at = utcnow()
     listing.missing_full_scans = 0

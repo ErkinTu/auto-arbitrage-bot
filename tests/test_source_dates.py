@@ -148,6 +148,49 @@ def test_fresh_cursor_pages_by_update_date(db) -> None:  # noqa: F811
     assert seen == [item.id for item in expected]
 
 
+def test_sync_never_moves_update_date_back_or_clears_it() -> None:
+    session = _lalafo_session()
+    source, target = _setup(session)
+    feed = _feed_item(101, 395000, "KGS")
+    detail = _detail_item(101, 395000, "KGS")
+    run_sync(
+        session,
+        FakeLalafoParser(feed=[feed], details={101: detail}, usd_rate_kgs=Decimal("87.45")),
+        source,
+        target,
+        mode="fresh",
+    )
+    listing = session.scalar(select(Listing).where(Listing.external_id == "101"))
+    # Досверка (валидатор карточек) уже взяла дату новее, чем отдаст лента.
+    later = datetime.fromtimestamp(feed["updated_time"] + 5 * 86400, timezone.utc)
+    listing.source_updated_at = later
+    session.commit()
+
+    run_sync(
+        session,
+        FakeLalafoParser(feed=[feed], details={101: detail}, usd_rate_kgs=Decimal("87.45")),
+        source,
+        target,
+        mode="fresh",
+    )
+    session.refresh(listing)
+    assert _aware(listing.source_updated_at) == later
+
+    # Элемент вовсе без дат известную дату не обнуляет.
+    for raw in (feed, detail):
+        raw.pop("created_time")
+        raw.pop("updated_time")
+    run_sync(
+        session,
+        FakeLalafoParser(feed=[feed], details={101: detail}, usd_rate_kgs=Decimal("87.45")),
+        source,
+        target,
+        mode="fresh",
+    )
+    session.refresh(listing)
+    assert _aware(listing.source_updated_at) == later
+
+
 def test_new_24h_sorts_fresh_by_first_seen_with_own_cursor(db) -> None:  # noqa: F811
     Factory, ids = db
     now = _now()
