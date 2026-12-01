@@ -122,6 +122,12 @@ def _upgrade_postgres_schema() -> None:
         # Дайджест: номер пачки у строк, ушедших списком (кнопка «Показать с фото»).
         "ALTER TABLE sent_notifications ADD COLUMN IF NOT EXISTS batch_id INTEGER",
         "CREATE INDEX IF NOT EXISTS ix_sent_notifications_user_batch ON sent_notifications (user_id, batch_id)",
+        # Повтор «цена снижена» (задача 51): цена в последнем пуше этому человеку
+        # и учёт повторов. Старым строкам цену восстанавливает матчер по истории
+        # (`price_drop.price_at_send`), бэкфилл не нужен.
+        "ALTER TABLE sent_notifications ADD COLUMN IF NOT EXISTS price_usd NUMERIC(12, 2)",
+        "ALTER TABLE sent_notifications ADD COLUMN IF NOT EXISTS price_drop_sent_at TIMESTAMP WITH TIME ZONE",
+        "ALTER TABLE sent_notifications ADD COLUMN IF NOT EXISTS price_drop_count INTEGER NOT NULL DEFAULT 0",
         # Фильтр по топливу (план 01.11.2026, п. Е): группа объявления и выбор
         # в фильтре. Nullable; бэкфилл — `cli.py fuel-backfill` (lalafo из
         # fuel_type, mashina — разметкой через API).

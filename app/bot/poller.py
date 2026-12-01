@@ -33,6 +33,7 @@ from app.bot.db import mark_user_blocked, refresh_showcase, tag_digest_rows
 from app.bot.digest import batch_id_for
 from app.bot.executors import run_background
 from app.bot.matching import PendingNotification, match_new_listings
+from app.bot.price_drop import DropRule
 from app.bot.notifier import BotLike, send_notifications
 from app.core.config import get_settings
 from app.db.session import SessionLocal
@@ -212,6 +213,7 @@ def collect_matches(cycle_counts: dict[int, int] | None = None) -> list[PendingN
             require_photo=settings.bot_push_require_photo,
             max_below_percent=settings.bot_max_below_market_percent,
             cycle_counts=cycle_counts,
+            price_drop=DropRule.from_settings(settings) if settings.bot_price_drop_enabled else None,
         )
 
 
