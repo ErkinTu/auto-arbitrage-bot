@@ -38,6 +38,7 @@ from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.services.lookup import ensure_brand_targets, get_or_create_source
 from app.services.fuel_labeling import label_mashina_fuel
+from app.services.source_dates import refresh_mashina_ups
 from app.services.schedule import local_now, seconds_until_window, window_end_utc
 from app.services.sources import LALAFO, MASHINA, SOURCE_NAMES, build_parser, source_base_url
 from app.services.sync import run_sync, utcnow
@@ -103,6 +104,8 @@ def sync_source(source_name: str) -> None:
                     )
             if source_name == MASHINA and settings.mashina_fuel_fresh_pages > 0:
                 _label_fresh_mashina_fuel(session, parser, source.id, settings.mashina_fuel_fresh_pages)
+            if source_name == MASHINA and settings.mashina_ups_fresh_pages > 0:
+                _refresh_mashina_ups(session, parser, source.id, settings.mashina_ups_fresh_pages)
         finally:
             parser.close()
 
@@ -123,6 +126,24 @@ def _label_fresh_mashina_fuel(session, parser, source_id: int, pages: int) -> No
     except Exception:
         session.rollback()
         logger.exception("mashina fuel labeling (fresh) failed")
+
+
+def _refresh_mashina_ups(session, parser, source_id: int, pages: int) -> None:
+    """Дата «Обновлено» поднятым старым объявлениям mashina (services/source_dates.py).
+    Пушей не касается; ошибка — не повод ронять обход."""
+    try:
+        report = refresh_mashina_ups(session, parser, source_id, pages=pages)
+        logger.info(
+            "mashina ups (fresh): requests=%s seen=%s known=%s updated=%s failed=%s",
+            report.requests,
+            report.seen,
+            report.known,
+            report.updated,
+            report.failed,
+        )
+    except Exception:
+        session.rollback()
+        logger.exception("mashina ups (fresh) failed")
 
 
 def collect_matches(cycle_counts: dict[int, int] | None = None) -> list[PendingNotification]:

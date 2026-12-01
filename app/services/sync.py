@@ -23,9 +23,10 @@ from app.models import (
 from app.parsers.base import ParserAdapter
 from app.services.catalog_service import resolve_normalized_listing
 from app.services.images import extract_image_url, extract_image_urls, is_placeholder_image
-from app.services.normalizer import NormalizedListing
+from app.services.normalizer import NormalizedListing, _from_unix
 from app.services.fuel import fuel_group_from_lalafo
 from app.services.phones import normalize_phone
+from app.services.source_dates import move_forward, seller_updated_at
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +106,8 @@ def _set_current_fields(listing: Listing, item: NormalizedListing) -> None:
     listing.status = item.status
     listing.source_created_at = item.source_created_at
     listing.source_upped_at = item.source_upped_at
+    # Вне payload_hash: выводится из двух строк выше (services/source_dates.py).
+    listing.source_updated_at = seller_updated_at(item.source_created_at, item.source_upped_at)
     listing.payload_hash = item.payload_hash
     listing.last_seen_at = utcnow()
     listing.missing_full_scans = 0
@@ -508,6 +511,13 @@ def validate_stale_lalafo_listings(
                         status_id,
                     )
                 listing.last_seen_at = utcnow()
+                # Дата обновления из карточки: лента lalafo даёт только новейшие 50,
+                # правку старого объявления видит лишь валидатор. Только вперёд и
+                # только производная колонка — `source_created_at` держит свежесть пушей.
+                move_forward(
+                    listing,
+                    seller_updated_at(_from_unix(detail.get("created_time")), _from_unix(detail.get("updated_time"))),
+                )
                 if listing.image_url is None:
                     listing.image_url = extract_image_url(detail)
                 if listing.image_urls is None:

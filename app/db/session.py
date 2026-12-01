@@ -152,6 +152,14 @@ def _upgrade_postgres_schema() -> None:
         # Лента сайта (09.11.2026): «свежие» с курсором по (first_seen_at, id),
         # только активные — частичный индекс в разы меньше полного.
         "CREATE INDEX IF NOT EXISTS ix_listing_feed_fresh ON listings (first_seen_at DESC, id DESC) WHERE is_active",
+        # Дата обновления у продавца (задача 99, 01.12.2026, services/source_dates.py):
+        # nullable, бэкфилл — `cli.py source-updated-backfill` после выката.
+        "ALTER TABLE listings ADD COLUMN IF NOT EXISTS source_updated_at TIMESTAMPTZ",
+        # «Свежие» = по дате обновления у продавца, без неё — по дате получения.
+        # Индекс по тому же выражению, что в `public_feed._fresh_key` (иначе
+        # планировщик его не сопоставит), частичный — как ix_listing_feed_fresh.
+        "CREATE INDEX IF NOT EXISTS ix_listing_feed_updated ON listings "
+        "((COALESCE(source_updated_at, first_seen_at)) DESC, id DESC) WHERE is_active",
     )
     for statement in statements:
         _apply(statement)

@@ -34,7 +34,7 @@ from app.bot.matching import MarketEstimate, is_complete_listing
 from app.core.config import get_settings
 from app.models import BestPin, Brand, CarModel, DailyMarketStat, Listing, ListingPriceHistory, ParserRun, Source
 from app.services.exchange import get_latest_usd_rate
-from app.services import best_picks, public_ids, same_car
+from app.services import best_picks, public_ids, same_car, source_dates
 from app.services.confidence import confidence_parts, confidence_score
 from app.services.images import real_photo
 from app.services.normalizer import MAX_PLAUSIBLE_PRICE_USD, MIN_PLAUSIBLE_PRICE_USD
@@ -114,7 +114,7 @@ def _now() -> datetime:
 
 def encode_cursor(sort: Sort, listing: Listing) -> str:
     key = (
-        listing.first_seen_at.isoformat()
+        source_dates.fresh_value(listing).isoformat()
         if sort == "fresh"
         else str(listing.current_price_usd)
     )
@@ -239,7 +239,9 @@ def _base_query(flt: FeedFilter, *, now: datetime) -> Select:
 
 def _order(query: Select, sort: Sort, cursor: str | None) -> Select:
     if sort == "fresh":
-        column, descending = Listing.first_seen_at, True
+        # Дата обновления у продавца, без неё — дата получения (задача 99);
+        # индекс `ix_listing_feed_updated` — по этому же выражению.
+        column, descending = source_dates.fresh_key(), True
     elif sort == "price_asc":
         column, descending = Listing.current_price_usd, False
     else:
@@ -598,7 +600,13 @@ def serialize(
         "price_kgs": price_kgs,
         "price_drop_usd": price_drop,
         "market": market,
+        # Размещено на источнике (без даты источника — когда получили мы).
         "published_at": listing.source_created_at or listing.first_seen_at,
+        # Обновлено продавцом (max(создано, поднято)); null — источник даты не дал.
+        "source_updated_at": listing.source_updated_at,
+        # Что показывать в ленте и по чему сортируются «Свежие».
+        "updated_at": source_dates.fresh_value(listing),
+        # Получено нами — когда объявление впервые попало в базу.
         "first_seen_at": listing.first_seen_at,
         "is_active": listing.is_active,
         "deactivated_at": listing.deactivated_at,
@@ -1022,7 +1030,9 @@ def _best_scan(session: Session, now: datetime, cfg: best_picks.BestConfig, size
         base = _base_query(FeedFilter(with_photo=True), now=now).where(
             Listing.first_seen_at >= now - timedelta(hours=hours)
         )
-        rows = list(session.scalars(_order(base, "fresh", None).limit(_DEAL_SCAN_MAX)).all())
+        # По дате получения, а не «Свежим»: окно отбора — тоже по first_seen_at.
+        ordered = base.order_by(Listing.first_seen_at.desc(), Listing.id.desc())
+        rows = list(session.scalars(ordered.limit(_DEAL_SCAN_MAX)).all())
         by_id = {row.id: row for row in rows}
         cands = [c for c in (_best_candidate(i, by_id[i["id"]], now) for i in _enrich(session, rows, now)) if c]
         result = best_picks.select(cands, size=size, now_year=now.year, cfg=cfg)

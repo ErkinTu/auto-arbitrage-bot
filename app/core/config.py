@@ -428,6 +428,10 @@ class Settings(BaseSettings):
     # Полная — worker раз в сутки ночью, с full_scan_hour до начала окна бота
     # (~550 запросов, ~20 мин); выключатель — MASHINA_FUEL_FULL_ENABLED=false.
     mashina_fuel_fresh_pages: int = 1
+    # Дата обновления у продавца (задача 99, services/source_dates.py): после
+    # fresh-обхода mashina — столько страниц «последние 100 по upped_at» по всем
+    # маркам (fresh идёт по created_at и поднятые старые не видит). 0 — выключено.
+    mashina_ups_fresh_pages: int = 1
     mashina_fuel_full_enabled: bool = True
     full_scan_brand_pause_seconds: int = 60
     full_scan_page_size: int = 100

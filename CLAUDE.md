@@ -411,6 +411,15 @@ httpx, pydantic-settings. Зависимости через **uv**. Линт/т�
   mashina нормализатор её не знает и синк её не затирает. Неизвестное топливо
   под выбранные типы не попадает. После выката — `cli.py fuel-backfill`.
 
+- **Три даты объявления** (задача 99, 01.12.2026, `feature/source-updated-at`, на проде нет;
+  `services/source_dates.py`): размещено — `source_created_at`, обновлено продавцом —
+  `source_updated_at` = max(создано, поднято) (mashina `upped_at` = «Обновлено», lalafo `updated_time`),
+  получено нами — `first_seen_at`. Лента сайта «Свежие» — по `COALESCE(source_updated_at, first_seen_at)`
+  (индекс-выражение `ix_listing_feed_updated`, менять выражение — только вместе с индексом). mashina
+  fresh идёт по `created_at`, поэтому поднятые старые досверяются 1 запросом «по `upped_at`» после
+  каждого обхода (`MASHINA_UPS_FRESH_PAGES`). Бот по-прежнему считает свежесть по `source_created_at`.
+  После выката — `cli.py source-updated-backfill`.
+
 - **Защита от частых нажатий** (на проде с 01.11.2026; `PLAN_2026-11-01.md § К`):
   у бота три пула потоков (`bot/executors.py`): база — `asyncio.to_thread`
   (пул задан явно, `BOT_DB_THREADS`), запросы к источникам ПО НАЖАТИЮ —
@@ -507,6 +516,7 @@ docker compose exec -T worker uv run python -m app.cli <cmd>
 `funnel [--days 30]` (воронка: старты → триалы → пейвол → платежи → оплаты),
 `fuel-backfill [--source]` (группа топлива старым объявлениям: lalafo из
 `fuel_type`, mashina — разметка через API, ~20 мин; один раз после выката),
+`source-updated-backfill` (дата обновления у продавца из колонок, пачками; один раз после выката задачи 99),
 `lalafo-maintenance` (валидатор карточек lalafo + фолбэк «зависших» сейчас, не
 дожидаясь полуночи — после простоя прокси или смены потолка),
 `preset-volume [--days 7]` (сколько «ниже рынка» в сутки по КР при 5–25% и по

@@ -86,6 +86,18 @@ class MashinaParser(ParserAdapter):
         }
         return self._get_page(params, page)
 
+    def fetch_upped_page(self, *, page: int, size: int = 100) -> FetchPage:
+        """Последние поднятые/обновлённые по всем маркам (`sort_by=upped_at`):
+        дата «Обновлено» старым объявлениям (services/source_dates.py)."""
+        params: dict[str, Any] = {
+            "category_id": 1,
+            "sort_by": "upped_at",
+            "order": "desc",
+            "page": page,
+            "size": size,
+        }
+        return self._get_page(params, page)
+
     def _get_page(self, params: dict[str, Any], page: int) -> FetchPage:
         response: httpx.Response | None = None
         attempts = max(1, self.settings.request_retry_attempts)

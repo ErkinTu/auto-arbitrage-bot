@@ -206,6 +206,12 @@ class Listing(Base, TimestampMixin):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)
     source_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     source_upped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Когда продавец последний раз обновил/поднял объявление на источнике:
+    # max(создано, поднято) — mashina `upped_at` («Обновлено» на сайте),
+    # lalafo `updated_time` (переподача у lalafo сама сдвигает `created_time`).
+    # Лента «Свежие» сортируется по COALESCE(source_updated_at, first_seen_at)
+    # (services/source_dates.py). Вне payload_hash: выводится из полей хэша.
+    source_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
     deactivated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
