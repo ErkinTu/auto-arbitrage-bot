@@ -30,6 +30,7 @@ from app.services.fuel import fuel_display, unpack_fuel_groups
 from app.services.access_schedule import active_tier, load_active_tiers
 from app.services.blocklist import load_block_sets
 from app.services.filter_brands import filter_brand_set, unpack_brand_ids
+from app.services.filter_models import model_allows
 from app.services.filter_presets import load_brand_groups, min_year_for_age
 from app.services.normalizer import MIN_PLAUSIBLE_PRICE_USD
 from app.services.plans import TIER_DELAYED, effective_tier
@@ -317,7 +318,9 @@ def filter_matches(
     allowed_brands = filter_brand_set(user_filter, brand_groups)
     if allowed_brands is not None and listing.brand_id not in allowed_brands:
         return False
-    if user_filter.car_model_id is not None and listing.car_model_id != user_filter.car_model_id:
+    # Модели: пары «марка → модели» (`car_model_ids`) или legacy одна модель —
+    # `filter_models.model_allows` (у legacy — прежнее точное сравнение).
+    if not model_allows(user_filter, listing):
         return False
     if user_filter.year_from is not None and (
         listing.year is None or listing.year < user_filter.year_from
@@ -383,6 +386,7 @@ def _match_signature(user_filter: UserFilter) -> tuple:
         user_filter.max_age_years,
         user_filter.fuel_groups,
         user_filter.brand_ids,
+        user_filter.car_model_ids,
     )
 
 
@@ -518,6 +522,7 @@ def filter_priority(user_filter: UserFilter) -> int:
     if (
         user_filter.brand_id is not None
         or user_filter.car_model_id is not None
+        or user_filter.car_model_ids is not None
         or user_filter.brand_group is not None
         or user_filter.brand_ids is not None
     ):

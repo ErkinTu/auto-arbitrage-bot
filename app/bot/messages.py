@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+from collections.abc import Sequence
 from datetime import timezone
 from zoneinfo import ZoneInfo
 
@@ -13,6 +14,7 @@ from app.services.fuel import fuel_groups_label
 from app.services.phones import display_phone
 from app.services.access_schedule import ScheduleEntry
 from app.services.filter_brands import brands_label
+from app.services.filter_models import models_label
 from app.services.filter_presets import brand_group_label
 from app.services.plans import PLANS, TIER_DELAYED, Plan
 from app.services.regions import REGION_LABELS
@@ -1172,8 +1174,13 @@ def format_filter_line(
     brand_names: tuple[str, ...] | list[str] = (),
     price_min_usd: float | None = None,
     below_market_min_usd: int | None = None,
+    models_by_brand: Sequence[tuple[str, Sequence[str]]] = (),
 ) -> str:
-    if brand_name is not None:
+    # Выбраны модели (задача 102): «Toyota Camry / Corolla, Lexus». Одна марка и
+    # одна модель дают ровно прежнее «Toyota Camry».
+    if any(models for _, models in models_by_brand):
+        parts = [models_label((brand, list(models)) for brand, models in models_by_brand)]
+    elif brand_name is not None:
         parts = [f"{brand_name} {model_name}" if model_name else f"{brand_name} (все модели)"]
     elif len(brand_names) >= 2:
         parts = [brands_label(brand_names)]

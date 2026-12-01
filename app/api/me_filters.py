@@ -34,6 +34,7 @@ from app.models import BotUser
 from app.schemas import PushFilter, PushFilterIn, PushFilterPreview, PushFilters, PushFilterUpdate
 from app.services import push_filters as pf
 from app.services.filter_brands import MAX_FILTER_BRANDS
+from app.services.filter_models import MAX_FILTER_MODELS
 from app.services.regions import REGION_CHOICES
 from app.services.site_auth import Viewer, role_at_least
 from app.services.telegram import send_message
@@ -120,6 +121,7 @@ def _summary(item: bot_db.FilterDTO) -> str:
         brand_group=item.brand_group,
         max_age_years=item.max_age_years,
         fuel_groups=item.fuel_groups,
+        models_by_brand=item.models_by_brand(),
     )
 
 
@@ -135,6 +137,7 @@ def _serialize(item: bot_db.FilterDTO, telegram_id: int) -> dict:
         "id": item.id,
         "summary": _summary(item),
         "brands": brands,
+        "models": [{"id": m.id, "name": m.name, "brand_id": m.brand_id} for m in item.models],
         "model_id": item.car_model_id if len(brands) == 1 else None,
         "model_name": item.model_name if len(brands) == 1 else None,
         "year_from": item.year_from,
@@ -161,7 +164,8 @@ def _spec(session: Session, payload: PushFilterIn) -> pf.PushFilterSpec:
         return pf.validate_spec(
             session,
             brand_ids=payload.brand_ids,
-            model_id=payload.model_id,
+            # Старая вкладка сайта шлёт одну `model_id` — это та же модель в списке.
+            model_ids=[*payload.model_ids, *([payload.model_id] if payload.model_id else [])],
             year_from=payload.year_from,
             year_to=payload.year_to,
             max_age_years=payload.max_age_years,
@@ -204,6 +208,7 @@ def list_filters(viewer: Annotated[Viewer, Depends(require_user)]) -> dict:
         "limit": quota.limit,
         "can_edit": role_at_least(viewer.role, "subscriber"),
         "max_brands": MAX_FILTER_BRANDS,
+        "max_models": MAX_FILTER_MODELS,
         "brands": [{"id": b.id, "name": b.name} for b in bot_db.list_brands()],
         "market_percents": list(pf.MARKET_PERCENTS),
         "regions": [{"value": value, "label": label} for value, label in REGION_CHOICES],

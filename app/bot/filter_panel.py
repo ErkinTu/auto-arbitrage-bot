@@ -22,10 +22,16 @@
 Шаг 1 «Марка» (решение владельца 10.11.2026) — тоже несколько: нажатие на марку
 переключает её, «Готово →» идёт дальше, «Все марки» сбрасывает. Кнопка группы
 («Японские марки») отмечает разом её марки — дальше лишнюю можно снять.
-Модель выбирается, только если марка одна. В черновике — `brand_ids` и
-`brand_labels` (имена в том же порядке); `brand_id`/`brand_name` — производные
-«ровно одна марка», на них опирается шаг модели. Хранение —
+В черновике — `brand_ids` и `brand_labels` (имена в том же порядке);
+`brand_id`/`brand_name` — производные «ровно одна марка». Хранение —
 `services/filter_brands.py`.
+
+Шаг 2 «Модель» (задача 102, 01.12.2026) — тоже несколько, и модели привязаны
+к своей марке: «Toyota Camry, Corolla + Lexus любой». В черновике — `models`:
+список `[id марки, id модели, имя]`; хранение — `services/filter_models.py`.
+Одна марка — сразу её модели; несколько — список марок с кнопками «модели ▸»
+(и такие же кнопки на шаге марок), открытая марка — `model_brand`. Марку или
+модель можно найти текстом на шагах 1–2: «Camry», «toyota camry».
 """
 
 from __future__ import annotations
@@ -40,6 +46,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from app.bot.messages import format_filter_line, price_range_label
 from app.services.filter_brands import MAX_FILTER_BRANDS, brands_label, pack_brand_ids
+from app.services.filter_models import MAX_FILTER_MODELS, group_models_by_brand, model_fields, models_label
 from app.services.filter_presets import BRAND_GROUPS, brand_group_label
 from app.services.fuel import (
     FUEL_GROUPS,
@@ -86,8 +93,8 @@ STEP_TITLES = {
     STEP_REGION: "Регион",
     STEP_FUEL: "Топливо",
 }
-# Шаги, где принимается ввод текстом.
-TEXT_STEPS = (STEP_YEARS, STEP_MILEAGE, STEP_PRICE, STEP_MARKET)
+# Шаги, где принимается ввод текстом (на 1–2 — поиск марки/модели).
+TEXT_STEPS = (STEP_BRAND, STEP_MODEL, STEP_YEARS, STEP_MILEAGE, STEP_PRICE, STEP_MARKET)
 
 MODELS_PER_PAGE = 30  # у Toyota 111 моделей, а в сообщении не больше ~100 кнопок
 MARKET_PERCENTS = (5, 10, 20)
@@ -140,11 +147,51 @@ def _draft_brands(draft: dict) -> list[int]:
     return [draft["brand_id"]] if draft.get("brand_id") else []
 
 
+def _draft_models(draft: dict) -> list[list]:
+    """Выбранные модели черновика: `[id марки, id модели, имя]`."""
+    return [list(item) for item in draft.get("models") or ()]
+
+
+def _model_brand(draft: dict) -> int | None:
+    """Марка, чьи модели сейчас открыты на шаге 2; None — список марок (или марок нет)."""
+    ids = _draft_brands(draft)
+    if len(ids) == 1:
+        return ids[0]
+    current = draft.get("model_brand")
+    return current if current in ids else None
+
+
+# Для хендлеров: какие марки выбраны и чьи модели открыты.
+def draft_brand_ids(draft: dict) -> list[int]:
+    return _draft_brands(draft)
+
+
+def current_model_brand(draft: dict) -> int | None:
+    return _model_brand(draft)
+
+
+def _brand_label(draft: dict, brand_id: int) -> str:
+    names = dict(zip(_draft_brands(draft), draft.get("brand_labels") or ()))
+    return names.get(brand_id) or draft.get("brand_name") or ""
+
+
+def _model_groups(draft: dict) -> list[tuple[str, list[str]]]:
+    ids = _draft_brands(draft)
+    labels = draft.get("brand_labels") or [draft.get("brand_name") or ""] * len(ids)
+    models = [(b, "", name) for b, _, name in _draft_models(draft)]
+    return group_models_by_brand(list(zip(ids, labels)), models)
+
+
 def _set_brands(draft: dict, ids: list[int], labels: list[str]) -> dict:
-    """Записать выбор марок и производные «ровно одна марка»."""
+    """Записать выбор марок и производные «ровно одна марка».
+
+    Модели снятых марок уходят вместе с ними, остальные остаются.
+    """
     single = len(ids) == 1
-    if not single or ids[0] != draft.get("brand_id"):
-        draft.update(car_model_id=None, model_name=None)
+    chosen = set(ids)
+    draft["models"] = [item for item in _draft_models(draft) if item[0] in chosen]
+    if draft.get("model_brand") not in chosen:
+        draft["model_brand"] = None
     draft.update(
         brand_ids=ids,
         brand_labels=labels,
@@ -173,8 +220,9 @@ def draft_from_filter(item) -> dict:
         "brand_id": item.brand_id if len(ids) == 1 else None,
         "brand_name": item.brand_name if len(ids) == 1 else None,
         "brand_group": item.brand_group if not ids else None,
-        "car_model_id": item.car_model_id,
-        "model_name": item.model_name,
+        "models": [[m.brand_id, m.id, m.name] for m in item.models]
+        or ([[item.brand_id, item.car_model_id, item.model_name or ""]] if item.car_model_id and item.brand_id else []),
+        "model_brand": None,
         "year_from": item.year_from,
         "year_to": item.year_to,
         "max_age_years": item.max_age_years,
@@ -200,7 +248,7 @@ def filter_fields(draft: dict) -> dict:
     return {
         "brand_id": single,
         "brand_ids": pack_brand_ids(ids),
-        "car_model_id": draft.get("car_model_id") if single else None,
+        **model_fields(ids, [(b, m) for b, m, _ in _draft_models(draft)]),
         "year_from": draft.get("year_from"),
         "year_to": draft.get("year_to"),
         "mileage_max_km": draft.get("mileage_max_km"),
@@ -222,7 +270,8 @@ def summary(draft: dict) -> str:
     return format_filter_line(
         brand_name=draft.get("brand_name") if fields["brand_id"] else None,
         brand_names=draft.get("brand_labels") or () if fields["brand_ids"] else (),
-        model_name=draft.get("model_name") if fields["car_model_id"] else None,
+        model_name=None,
+        models_by_brand=_model_groups(draft),
         year_from=fields["year_from"],
         year_to=fields["year_to"],
         mileage_max_km=fields["mileage_max_km"],
@@ -269,7 +318,12 @@ def step_value(draft: dict, step: int) -> str | None:
             return brands_label(draft.get("brand_labels") or [str(i) for i in ids])
         return brand_group_label(draft.get("brand_group"))
     if step == STEP_MODEL:
-        return draft.get("model_name") if draft.get("brand_id") and draft.get("car_model_id") else None
+        if not _draft_models(draft):
+            return None
+        groups = _model_groups(draft)
+        if len(groups) == 1:
+            return models_label([("", groups[0][1])])
+        return models_label(groups)
     if step == STEP_YEARS:
         return years_label(draft)
     if step == STEP_MILEAGE:
@@ -309,9 +363,12 @@ _EMPTY_LABELS = {
 _PROMPTS = {
     STEP_BRAND: (
         f"Марки - можно отметить несколько (до {MAX_FILTER_BRANDS}), затем «Готово». "
-        "Модель - если выбрана одна марка. «Все марки» - без ограничения."
+        "Модели - на шаге 2, у каждой марки свои. «Все марки» - без ограничения."
     ),
-    STEP_MODEL: "Модель выбранной марки.",
+    STEP_MODEL: (
+        f"Модели - можно отметить несколько (до {MAX_FILTER_MODELS}), затем «Готово». "
+        "«Любая модель» - без ограничения."
+    ),
     STEP_YEARS: "Годы выпуска. Пример: <code>2015-2022</code>, <code>от 2018</code> или <code>до 2012</code>.",
     STEP_MILEAGE: "Максимальный пробег, км. Пример: <code>150000</code> или <code>150к</code>.",
     STEP_PRICE: (
@@ -350,15 +407,22 @@ def render_text(draft: dict, step: int, *, editing: bool = False, notice: str | 
         lines.append(ALL_CARS_HINT)
     lines.append("")
     if notice:
-        lines.append(f"⚠️ {html.escape(notice)}")
+        # «✅ Добавил …» после поиска — не предупреждение.
+        lines.append(html.escape(notice) if notice.startswith("✅") else f"⚠️ {html.escape(notice)}")
     prompt = _PROMPTS[step]
-    if step == STEP_MODEL and not draft.get("brand_id"):
-        prompt = (
-            "Модель выбирается, когда марка одна. Сейчас марок несколько - модель любая."
-            if len(_draft_brands(draft)) > 1
-            else "Модель выбирается после марки - сначала шаг 1."
-        )
-    if step in TEXT_STEPS:
+    if step == STEP_MODEL:
+        if not _draft_brands(draft):
+            prompt = "Модель выбирается после марки - сначала шаг 1. Или напишите модель сообщением: <code>Camry</code>."
+        elif _model_brand(draft) is None:
+            prompt = (
+                "Марок несколько - у каждой свои модели: нажмите «модели ▸» у марки. "
+                "Марка без выбранных моделей - любая модель."
+            )
+        else:
+            prompt = f"Модели {html.escape(_brand_label(draft, _model_brand(draft)))}. " + prompt
+    if step in (STEP_BRAND, STEP_MODEL):
+        prompt += "\nМожно найти марку или модель, написав её сообщением: <code>Camry</code>."
+    elif step in TEXT_STEPS:
         prompt += "\nМожно написать своё значение сообщением."
     lines.append(prompt)
     return "\n".join(lines)
@@ -397,24 +461,48 @@ def render_keyboard(
         for brand in brands:
             _button(builder, f"✅ {brand.name}" if brand.id in chosen_ids else brand.name, "brand", brand.id)
         sizes.extend(_pairs(len(brands)))
+        if len(chosen_ids) > 1:
+            # Несколько марок — у каждой своя кнопка моделей (задача 102 п.4).
+            ordered = _draft_brands(draft)
+            for brand_id in ordered:
+                _button(builder, _models_button(draft, brand_id), "mbrand", brand_id)
+            sizes.extend(_pairs(len(ordered)))
         if chosen_ids:
             _button(builder, f"Готово ({len(chosen_ids)}) →", "bdone")
             sizes.append(1)
     elif step == STEP_MODEL:
-        if draft.get("brand_id"):
-            _button(builder, _chosen("🔓 Любая модель", not draft.get("car_model_id")), "model", 0)
+        current = _model_brand(draft)
+        if current is not None:
+            chosen_models = {m for b, m, _ in _draft_models(draft) if b == current}
+            multi = len(_draft_brands(draft)) > 1
+            any_label = f"🔓 Любая модель {_brand_label(draft, current)}" if multi else "🔓 Любая модель"
+            _button(builder, _chosen(any_label, not chosen_models), "model", 0)
             sizes.append(1)
             pages = max(1, -(-len(models) // MODELS_PER_PAGE))
             page = min(max(model_page, 0), pages - 1)
             chunk = list(models)[page * MODELS_PER_PAGE : (page + 1) * MODELS_PER_PAGE]
             for model in chunk:
-                _button(builder, _chosen(model.name, draft.get("car_model_id") == model.id), "model", model.id)
+                _button(builder, f"✅ {model.name}" if model.id in chosen_models else model.name, "model", model.id)
             sizes.extend(_pairs(len(chunk)))
             if pages > 1:
                 _button(builder, "◀", "mpage", (page - 1) % pages)
                 _button(builder, f"{page + 1}/{pages}", "noop")
                 _button(builder, "▶", "mpage", (page + 1) % pages)
                 sizes.append(3)
+            if multi:
+                _button(builder, "◀ К маркам", "mbrand", 0)
+                _button(builder, "Готово →", "mdone")
+                sizes.append(2)
+            else:
+                done = f"Готово ({len(chosen_models)}) →" if chosen_models else "Готово →"
+                _button(builder, done, "mdone")
+                sizes.append(1)
+        elif _draft_brands(draft):
+            for brand_id in _draft_brands(draft):
+                _button(builder, _models_button(draft, brand_id), "mbrand", brand_id)
+                sizes.append(1)
+            _button(builder, "Готово →", "mdone")
+            sizes.append(1)
         else:
             _button(builder, "→ 1 Марка", "step", STEP_BRAND)
             sizes.append(1)
@@ -477,6 +565,13 @@ def render_keyboard(
     return builder.as_markup()
 
 
+def _models_button(draft: dict, brand_id: int) -> str:
+    """«Toyota: Camry, Corolla ▸» / «Lexus: все модели ▸»."""
+    names = [name for b, _, name in _draft_models(draft) if b == brand_id]
+    chosen = models_label([("", names)], per_brand=2) if names else "все модели"
+    return f"{_brand_label(draft, brand_id)}: {chosen} ▸"
+
+
 def _ordered(ids: set[int], names: dict[int, str]) -> tuple[list[int], list[str]]:
     """Марки по имени — подпись фильтра не зависит от порядка нажатий."""
     ordered = sorted(ids, key=lambda i: names.get(i, "").lower())
@@ -499,6 +594,8 @@ _ACTION_STEPS = {
     "group": STEP_BRAND,
     "bdone": STEP_BRAND,
     "model": STEP_MODEL,
+    "mbrand": STEP_MODEL,
+    "mdone": STEP_MODEL,
     "years": STEP_YEARS,
     "mileage": STEP_MILEAGE,
     "price": STEP_PRICE,
@@ -510,7 +607,7 @@ _ACTION_STEPS = {
 }
 # Выбор нескольких вариантов: нажатие не уводит со шага. Цена «от» — тоже:
 # следом обычно выбирают «до» (задача 95).
-_STAY_ACTIONS = frozenset({"fuel", "group", "pmin"})
+_STAY_ACTIONS = frozenset({"fuel", "group", "pmin", "mbrand"})
 FUEL_ALL = "all"
 
 
@@ -525,30 +622,47 @@ def brand_limit_reached(draft: dict, action: str, value: str, brands=()) -> bool
     return False
 
 
-def apply_choice(draft: dict, action: str, value: str, brands=()) -> tuple[dict, bool]:
+def model_limit_reached(draft: dict, action: str, value: str) -> bool:
+    """Нажатие добавит модель сверх `MAX_FILTER_MODELS` — хендлер покажет отказ."""
+    if action != "model" or not value.isdigit() or not int(value):
+        return False
+    chosen = {m for _, m, _ in _draft_models(draft)}
+    return int(value) not in chosen and len(chosen) + 1 > MAX_FILTER_MODELS
+
+
+def apply_choice(draft: dict, action: str, value: str, brands=(), models=()) -> tuple[dict, bool]:
     """Применяет кнопку выбора; возвращает (черновик, перейти ли к следующему шагу).
 
     Топливо и марки — переключатели: черновик меняется, шаг остаётся (False);
     дальше — «Готово →» (`bdone`) или «Все марки». `brands` — каталог марок
-    (`db.list_brands`): из него имена выбранных и состав группы.
+    (`db.list_brands`): из него имена выбранных и состав группы. Модели — тоже
+    переключатели; `models` — модели открытой марки (`db.list_models`).
 
     Принятый выбор отмечает шаг пройденным; «Все марки» и группа — ещё и шаг
     модели (выбирать её не из чего). Неизвестное значение (старая кнопка,
     подделанный callback) не меняет черновик.
     """
-    new, accepted = _apply_choice(draft, action, value, brands)
+    multi = len(_draft_brands(draft)) > 1
+    brand_open = _model_brand(draft) is not None
+    new, accepted = _apply_choice(draft, action, value, brands, models)
     if not accepted:
         return draft, False
     steps = [_ACTION_STEPS[action]]
-    if action in ("brand", "group", "bdone") and not new.get("brand_id"):
-        steps.append(STEP_MODEL)
+    if action in ("brand", "group", "bdone") and not _draft_brands(new):
+        steps.append(STEP_MODEL)  # без марок модели выбирать не из чего
     if action == "brand":
         # Марка — переключатель; дальше идёт только «Все марки» (value 0).
         return mark_done(new, *steps), value == "0"
+    if action == "model":
+        # Модель — переключатель; «Любая модель» у единственной марки — дальше.
+        return mark_done(new, *steps), value == "0" and not multi
+    if action == "mdone":
+        # «Готово» в моделях одной из нескольких марок — назад к списку марок.
+        return mark_done(new, *steps), not (multi and brand_open)
     return mark_done(new, *steps), action not in _STAY_ACTIONS
 
 
-def _apply_choice(draft: dict, action: str, value: str, brands=()) -> tuple[dict, bool]:
+def _apply_choice(draft: dict, action: str, value: str, brands=(), models=()) -> tuple[dict, bool]:
     draft = dict(draft)
     names = {b.id: b.name for b in brands}
     if action == "brand":
@@ -578,11 +692,29 @@ def _apply_choice(draft: dict, action: str, value: str, brands=()) -> tuple[dict
     if action == "bdone":
         return draft, bool(_draft_brands(draft))
     if action == "model":
-        if not value.isdigit():
+        current = _model_brand(draft)
+        if not value.isdigit() or current is None:
             return draft, False
-        draft["car_model_id"] = int(value) or None
-        if not draft["car_model_id"]:
-            draft["model_name"] = None
+        model_id = int(value)
+        kept = [item for item in _draft_models(draft) if not (item[0] == current and (not model_id or item[1] == model_id))]
+        if model_id and len(kept) == len(_draft_models(draft)):
+            # Не было — добавить (только модель из списка открытой марки).
+            model = next((m for m in models if m.id == model_id), None)
+            if model is None or len(kept) + 1 > MAX_FILTER_MODELS:
+                return draft, False
+            kept.append([current, model.id, model.name])
+        draft["models"] = sorted(kept, key=lambda item: (item[0], item[2].lower()))
+        if not model_id and len(_draft_brands(draft)) > 1:
+            draft["model_brand"] = None  # «Любая модель Lexus» — назад к маркам
+        return draft, True
+    if action == "mbrand":
+        if not value.isdigit() or (int(value) and int(value) not in _draft_brands(draft)):
+            return draft, False
+        draft["model_brand"] = int(value) or None
+        return draft, True
+    if action == "mdone":
+        if len(_draft_brands(draft)) > 1 and _model_brand(draft) is not None:
+            draft["model_brand"] = None
         return draft, True
     if action == "years":
         if value == "any":
@@ -744,8 +876,96 @@ def _enable_market(draft: dict) -> None:
         draft.update(below_market_only=True, below_market_percent=MARKET_PERCENTS[0])
 
 
-def apply_text(draft: dict, step: int, text: str) -> tuple[dict, str | None]:
-    """Ручной ввод для шага. Возвращает (черновик, ошибка для показа или None)."""
+# --- поиск марки/модели текстом (задача 102 п.4) -------------------------------------
+
+SEARCH_MIN_LENGTH = 2
+SEARCH_SHOW = 6
+
+
+def _norm(text: str) -> str:
+    """«Land Cruiser», «land-cruiser», «LANDCRUISER» — одно и то же."""
+    return re.sub(r"[^0-9a-zа-я]", "", (text or "").lower().replace("ё", "е"))
+
+
+def search_catalog(text: str, brands=(), catalog=()) -> tuple[list, list]:
+    """Марки и модели (`db.list_catalog_models`) под запрос: (марки, модели).
+
+    Сначала точное совпадение имени (в том числе «марка модель»: «toyota camry»),
+    иначе — по началу имени. Без транслита и сленга: «камри» не найдёт Camry
+    (это поиск сайта, задача 22).
+    """
+    query = _norm(text)
+    if len(query) < SEARCH_MIN_LENGTH:
+        return [], []
+    by_id = {b.id: b for b in brands}
+    catalog = [m for m in catalog if m.brand_id in by_id]
+    exact_brands = [b for b in brands if _norm(b.name) == query]
+    exact_models = [m for m in catalog if _norm(m.name) == query]
+    # «toyota camry»: марка в начале, остаток — модель этой марки.
+    for brand in brands:
+        head = _norm(brand.name)
+        if query.startswith(head) and len(query) > len(head):
+            rest = query[len(head):]
+            exact_models += [m for m in catalog if m.brand_id == brand.id and _norm(m.name) == rest]
+    if exact_brands or exact_models:
+        return exact_brands, exact_models
+    return (
+        [b for b in brands if _norm(b.name).startswith(query)],
+        [m for m in catalog if _norm(m.name).startswith(query)],
+    )
+
+
+def apply_search(draft: dict, text: str, brands=(), catalog=()) -> tuple[dict, str]:
+    """Текст на шагах 1–2: найти марку или модель и добавить в выбор.
+
+    Ровно одно совпадение — добавляем (модель — вместе с её маркой и открываем
+    её модели); несколько — подсказка «уточните»; ничего — «не нашёл».
+    Возвращает (черновик, сообщение для панели; «✅ …» — успех).
+    """
+    found_brands, found_models = search_catalog(text, brands, catalog)
+    names = {b.id: b.name for b in brands}
+    total = len(found_brands) + len(found_models)
+    if total == 0:
+        return draft, f"Не нашёл «{text.strip()[:40]}» среди марок и моделей бота."
+    if total > 1:
+        options = [b.name for b in found_brands] + [f"{names[m.brand_id]} {m.name}" for m in found_models]
+        more = f" и ещё {total - SEARCH_SHOW}" if total > SEARCH_SHOW else ""
+        return draft, f"Нашёл несколько: {', '.join(options[:SEARCH_SHOW])}{more}. Напишите точнее."
+    draft = dict(draft)
+    chosen = set(_draft_brands(draft))
+    if found_brands:
+        brand = found_brands[0]
+        if brand.id in chosen:
+            return draft, f"✅ {brand.name} уже выбрана."
+        if len(chosen) + 1 > MAX_FILTER_BRANDS:
+            return draft, f"В одном фильтре - до {MAX_FILTER_BRANDS} марок."
+        draft = _set_brands(draft, *_ordered(chosen | {brand.id}, names))
+        return mark_done(draft, STEP_BRAND), f"✅ Добавил марку {brand.name}."
+    model = found_models[0]
+    label = f"{names[model.brand_id]} {model.name}"
+    picked = _draft_models(draft)
+    if any(m == model.id for _, m, _ in picked):
+        return draft, f"✅ {label} уже выбрана."
+    if model.brand_id not in chosen and len(chosen) + 1 > MAX_FILTER_BRANDS:
+        return draft, f"В одном фильтре - до {MAX_FILTER_BRANDS} марок."
+    if len(picked) + 1 > MAX_FILTER_MODELS:
+        return draft, f"В одном фильтре - до {MAX_FILTER_MODELS} моделей."
+    if model.brand_id not in chosen:
+        draft = _set_brands(draft, *_ordered(chosen | {model.brand_id}, names))
+    picked = _draft_models(draft) + [[model.brand_id, model.id, model.name]]
+    draft["models"] = sorted(picked, key=lambda item: (item[0], item[2].lower()))
+    draft["model_brand"] = model.brand_id
+    return mark_done(draft, STEP_BRAND, STEP_MODEL), f"✅ Добавил {label}."
+
+
+def apply_text(draft: dict, step: int, text: str, *, brands=(), catalog=()) -> tuple[dict, str | None]:
+    """Ручной ввод для шага. Возвращает (черновик, ошибка для показа или None).
+
+    На шагах марки и модели — поиск (`apply_search`): сообщение есть всегда,
+    шаг не меняется (можно искать дальше).
+    """
+    if step in (STEP_BRAND, STEP_MODEL):
+        return apply_search(draft, text, brands, catalog)
     draft = dict(draft)
     if step == STEP_YEARS:
         years = parse_years(text)

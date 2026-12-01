@@ -117,20 +117,28 @@ KIA = BrandDTO(id=5, name="Kia")
 CATALOG = [TOYOTA, HONDA, LEXUS, SUBARU, KIA]
 
 
-def test_brand_is_toggle_and_model_only_for_single_brand() -> None:
-    """Несколько марок (10.11.2026): нажатие переключает, модель — только у одной."""
-    draft = {**fp.new_draft(), "brand_id": 1, "brand_name": "Toyota", "car_model_id": 10, "model_name": "Camry"}
+def test_brand_is_toggle_and_models_stay_with_their_brand() -> None:
+    """Несколько марок (10.11.2026): нажатие переключает. С 01.12.2026 (задача 102)
+    модель остаётся у своей марки и при нескольких марках."""
+    draft = {**fp.new_draft(), "brand_ids": [1], "brand_labels": ["Toyota"], "brand_id": 1,
+             "brand_name": "Toyota", "models": [[1, 10, "Camry"]]}
+    assert fp.filter_fields(draft)["car_model_id"] == 10  # одна марка + одна модель — прежний вид
     draft, advance = fp.apply_choice(draft, "brand", "5", CATALOG)
     assert not advance  # переключатель: остаёмся на шаге
     assert draft["brand_ids"] == [5, 1] and draft["brand_labels"] == ["Kia", "Toyota"]
-    assert draft["brand_id"] is None and draft["car_model_id"] is None
+    assert draft["brand_id"] is None and draft["models"] == [[1, 10, "Camry"]]
     fields = fp.filter_fields(draft)
-    assert fields["brand_id"] is None and fields["brand_ids"] == "1,5" and fields["car_model_id"] is None
-    assert "Kia, Toyota" in fp.render_text(draft, fp.STEP_BRAND)
-    # Снять одну — снова ровно одна марка, к ней можно модель.
+    assert fields["brand_id"] is None and fields["brand_ids"] == "1,5"
+    assert fields["car_model_id"] is None and fields["car_model_ids"] == "1:10"
+    assert "Kia, Toyota Camry" in fp.render_text(draft, fp.STEP_BRAND)
+    # Снять одну — снова ровно одна марка с моделью в прежнем виде.
     draft, _ = fp.apply_choice(draft, "brand", "5", CATALOG)
     assert draft["brand_id"] == 1 and draft["brand_name"] == "Toyota"
     assert fp.filter_fields(draft)["brand_ids"] is None
+    assert fp.filter_fields(draft)["car_model_id"] == 10
+    # Сняли марку — ушли и её модели.
+    gone, _ = fp.apply_choice(draft, "brand", "1", CATALOG)
+    assert gone["models"] == [] and fp.filter_fields(gone)["car_model_ids"] is None
     # «Готово» — дальше; «Все марки» — сброс и дальше.
     done, advance = fp.apply_choice(draft, "bdone", "", CATALOG)
     assert advance and fp.is_done(done, fp.STEP_BRAND)
@@ -232,8 +240,11 @@ def test_apply_text_by_step() -> None:
     assert error is None and draft["price_max_usd"] == 15000.0
     _, error = fp.apply_text(fp.new_draft(), fp.STEP_MILEAGE, "много")
     assert error and "150000" in error
-    _, error = fp.apply_text(fp.new_draft(), fp.STEP_BRAND, "Toyota")
+    _, error = fp.apply_text(fp.new_draft(), fp.STEP_REGION, "Бишкек")
     assert error == "На этом шаге выберите вариант кнопкой."
+    # Марка — поиск (задача 102 п.4): шаг не меняется, сообщение есть всегда.
+    draft, notice = fp.apply_text(fp.new_draft(), fp.STEP_BRAND, "toyota", brands=CATALOG)
+    assert notice == "✅ Добавил марку Toyota." and draft["brand_ids"] == [1]
 
 
 # --- черновик <-> фильтр ----------------------------------------------------------------
@@ -268,6 +279,7 @@ def test_draft_round_trip_keeps_every_field() -> None:
         "brand_id": 1,
         "brand_ids": None,
         "car_model_id": 10,
+        "car_model_ids": None,
         "year_from": 2015,
         "year_to": None,
         "mileage_max_km": 150000,
@@ -492,6 +504,9 @@ def flow(monkeypatch):
     monkeypatch.setattr(handlers.db, "filters_quota", lambda tid: botdb.FiltersQuota(used=0, limit=5))
     monkeypatch.setattr(handlers.db, "list_brands", lambda: [TOYOTA, HONDA])
     monkeypatch.setattr(handlers.db, "list_models", lambda brand_id: [CAMRY] if brand_id == 1 else [])
+    monkeypatch.setattr(
+        handlers.db, "list_catalog_models", lambda: [botdb.CatalogModelDTO(brand_id=1, id=10, name="Camry")]
+    )
 
     def create(tid, **fields):
         calls["create"].append(fields)
@@ -530,7 +545,8 @@ def test_create_flow_in_one_message(flow) -> None:
 
     _press(panel, state, "brand", "1")  # Toyota (переключатель)
     _press(panel, state, "bdone")  # «Готово» → шаг 2
-    _press(panel, state, "model", "10")  # Camry → шаг 3
+    _press(panel, state, "model", "10")  # Camry (переключатель, задача 102)
+    _press(panel, state, "mdone")  # «Готово» → шаг 3
     typed = _Message(bot, message_id=60, text="2015-2020")
     asyncio.run(handlers.panel_text(typed, state))
     assert typed.deleted  # ввод человека убран из чата
@@ -732,3 +748,37 @@ def test_deal_buttons_and_text() -> None:
     assert error is None and draft["below_market_min_usd"] == 700 and draft["below_market_only"]
     _, error = fp.apply_text(fp.new_draft(), fp.STEP_MARKET, "много")
     assert error is not None
+
+
+def test_multi_brand_models_flow_and_search(flow) -> None:
+    """Задача 102: «модели ▸» у марки открывает её модели, поиск текстом добавляет модель."""
+    state, calls = flow
+    bot = _Bot()
+    panel = _Message(bot)
+    asyncio.run(handlers.cb_preset(_Query(panel), PresetCB(code=CUSTOM_PRESET), state))
+    _press(panel, state, "brand", "1")
+    _press(panel, state, "brand", "2")
+    _press(panel, state, "mbrand", "1")  # «Toyota: все модели ▸» прямо с шага марок
+    data = asyncio.run(state.get_data())
+    assert data["step"] == fp.STEP_MODEL and fp.current_model_brand(data["draft"]) == 1
+    _press(panel, state, "model", "10")
+    _press(panel, state, "mdone")  # назад к списку марок
+    assert asyncio.run(state.get_data())["step"] == fp.STEP_MODEL
+    _press(panel, state, "mdone")  # дальше
+    assert asyncio.run(state.get_data())["step"] == fp.STEP_YEARS
+    _press(panel, state, "save")
+    [fields] = calls["create"]
+    assert fields["brand_ids"] == "1,2" and fields["car_model_ids"] == "1:10" and fields["car_model_id"] is None
+
+
+def test_text_search_on_brand_step_opens_models_of_found_model(flow) -> None:
+    state, _ = flow
+    bot = _Bot()
+    panel = _Message(bot)
+    asyncio.run(handlers.cb_preset(_Query(panel), PresetCB(code=CUSTOM_PRESET), state))
+    typed = _Message(bot, message_id=62, text="camry")
+    asyncio.run(handlers.panel_text(typed, state))
+    data = asyncio.run(state.get_data())
+    assert typed.deleted and data["step"] == fp.STEP_MODEL
+    assert data["draft"]["models"] == [[1, 10, "Camry"]] and data["draft"]["brand_ids"] == [1]
+    assert "✅ Добавил Toyota Camry." in bot.edits[-1][1]

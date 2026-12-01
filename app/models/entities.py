@@ -601,6 +601,10 @@ class UserFilter(Base, TimestampMixin):
     # Несколько марок (10.11.2026): id через запятую по возрастанию, только при
     # двух и более — одна марка живёт в brand_id (services/filter_brands.py).
     brand_ids: Mapped[str | None] = mapped_column(String(255))
+    # Несколько моделей (задача 102, 01.12.2026): пары «марка:модель» через
+    # запятую. Одна марка + одна модель — по-прежнему car_model_id, здесь NULL
+    # (services/filter_models.py).
+    car_model_ids: Mapped[str | None] = mapped_column(String(255))
     # «Не старше N лет» — год считается при матчинге, поэтому не устаревает,
     # в отличие от year_from. NULL = без ограничения.
     max_age_years: Mapped[int | None] = mapped_column(Integer)

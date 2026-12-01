@@ -33,6 +33,7 @@ from app.core.config import get_settings
 from app.models import BotUser, Brand, CarModel, Listing, ListingStatusHistory, UserFilter
 from app.services.blocklist import load_block_sets
 from app.services.filter_brands import MAX_FILTER_BRANDS, pack_brand_ids
+from app.services.filter_models import MAX_FILTER_MODELS, model_fields
 from app.services.filter_presets import load_brand_groups, min_year_for_age
 from app.services.fuel import FUEL_GROUPS, pack_fuel_groups
 from app.services.normalizer import MIN_PLAUSIBLE_PRICE_USD
@@ -66,7 +67,8 @@ class PushFilterSpec:
     """Проверенный фильтр уведомлений в терминах `user_filters`."""
 
     brand_ids: tuple[int, ...] = ()
-    model_id: int | None = None
+    # Модели — пары (марка, модель), задача 102; модели только выбранных марок.
+    model_pairs: tuple[tuple[int, int], ...] = ()
     year_from: int | None = None
     year_to: int | None = None
     max_age_years: int | None = None
@@ -84,7 +86,7 @@ class PushFilterSpec:
         return {
             "brand_id": single,
             "brand_ids": pack_brand_ids(self.brand_ids),
-            "car_model_id": self.model_id if single else None,
+            **model_fields(self.brand_ids, self.model_pairs),
             "year_from": self.year_from,
             "year_to": self.year_to,
             "max_age_years": self.max_age_years,
@@ -127,7 +129,7 @@ def validate_spec(
     session: Session,
     *,
     brand_ids: list[int],
-    model_id: int | None,
+    model_ids: list[int],
     year_from: int | None,
     year_to: int | None,
     max_age_years: int | None,
@@ -147,12 +149,19 @@ def validate_spec(
         unknown = set(brands) - allowed_brand_ids(session)
         if unknown:
             raise SpecError("brand_ids", "Такой марки нет в списке бота")
-    if model_id is not None:
-        if len(brands) != 1:
-            raise SpecError("model_id", "Модель выбирается только при одной марке")
-        model_brand = session.scalar(select(CarModel.brand_id).where(CarModel.id == model_id))
-        if model_brand != brands[0]:
-            raise SpecError("model_id", "Модель не этой марки")
+    models = sorted(set(model_ids))
+    pairs: tuple[tuple[int, int], ...] = ()
+    if models:
+        if not brands:
+            raise SpecError("model_ids", "Сначала выберите марку, потом модели")
+        if len(models) > MAX_FILTER_MODELS:
+            raise SpecError("model_ids", f"Не больше {MAX_FILTER_MODELS} моделей в одном фильтре")
+        model_brands = dict(
+            session.execute(select(CarModel.id, CarModel.brand_id).where(CarModel.id.in_(models))).all()
+        )
+        if any(model_brands.get(m) not in brands for m in models):
+            raise SpecError("model_ids", "Модель не из выбранных марок")
+        pairs = tuple(sorted((model_brands[m], m) for m in models))
 
     if max_age_years is not None and (year_from is not None or year_to is not None):
         raise SpecError("max_age_years", "Либо годы, либо «не старше N лет»")
@@ -192,7 +201,7 @@ def validate_spec(
 
     return PushFilterSpec(
         brand_ids=brands,
-        model_id=model_id if len(brands) == 1 else None,
+        model_pairs=pairs,
         year_from=year_from,
         year_to=year_to,
         max_age_years=max_age_years,
@@ -243,8 +252,16 @@ def _candidates(session: Session, spec: PushFilterSpec, since: datetime, now: da
     ]
     if spec.brand_ids:
         conditions.append(Listing.brand_id.in_(spec.brand_ids))
-    if spec.model_id is not None:
-        conditions.append(Listing.car_model_id == spec.model_id)
+    if spec.model_pairs:
+        # Марка с выбранными моделями — только они, остальные марки — любые
+        # (`filter_models.model_allows`; окончательно решает `filter_matches`).
+        with_models = {brand for brand, _ in spec.model_pairs}
+        conditions.append(
+            or_(
+                Listing.brand_id.not_in(with_models),
+                Listing.car_model_id.in_([model for _, model in spec.model_pairs]),
+            )
+        )
     if spec.year_from is not None:
         conditions.append(Listing.year >= spec.year_from)
     if spec.year_to is not None:

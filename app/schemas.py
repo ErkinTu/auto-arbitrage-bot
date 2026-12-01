@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Annotated, Literal
 
 from datetime import date, datetime
 
@@ -706,12 +706,16 @@ FuelGroupCode = Literal["petrol", "petrol_gas", "hybrid", "electric", "diesel"]
 class PushFilterIn(BaseModel):
     """Фильтр уведомлений с сайта — те же 8 критериев, что в панели бота.
 
-    Несколько марок — без модели; модель — только при одной марке. Годы —
-    либо диапазон, либо «не старше N лет». `below_market_percent` = null —
-    без «ниже рынка»; `region` = null — «Все авто» (вся КР и зарубеж).
+    Модели (`model_ids`, задача 102) — несколько, только выбранных марок: у
+    марки с выбранными моделями приходят только они, марка без моделей — любая.
+    `model_id` — прежнее поле (одна модель), принимается ради старых вкладок
+    сайта и добавляется к `model_ids`. Годы — либо диапазон, либо «не старше N
+    лет». `below_market_percent` = null — без «ниже рынка»; `region` = null —
+    «Все авто» (вся КР и зарубеж).
     """
 
     brand_ids: list[int] = Field(default_factory=list, max_length=10)
+    model_ids: list[Annotated[int, Field(ge=1)]] = Field(default_factory=list, max_length=10)
     model_id: int | None = Field(default=None, ge=1)
     year_from: int | None = None
     year_to: int | None = None
@@ -736,10 +740,19 @@ class PushFilterBrand(BaseModel):
     name: str
 
 
+class PushFilterModel(BaseModel):
+    id: int
+    name: str
+    brand_id: int
+
+
 class PushFilter(BaseModel):
     id: int
     summary: str  # та же строка, что в боте («Toyota, Lexus · до $15 000 · ниже рынка на 10%+»)
     brands: list[PushFilterBrand]
+    # Выбранные модели (задача 102): по марке, затем по имени; пусто — любые.
+    models: list[PushFilterModel] = Field(default_factory=list)
+    # Прежние поля: заполнены, только когда марка одна и модель одна.
     model_id: int | None
     model_name: str | None
     year_from: int | None
@@ -771,6 +784,7 @@ class PushFilters(BaseModel):
     limit: int
     can_edit: bool  # доступ к пушам есть (подписка, триал, группа)
     max_brands: int
+    max_models: int = 10
     brands: list[PushFilterBrand]  # марки, которые есть у бота (выбирать можно только их)
     market_percents: list[int]
     regions: list[PushFilterOptionsRegion]

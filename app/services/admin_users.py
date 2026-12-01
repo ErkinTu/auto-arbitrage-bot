@@ -43,6 +43,7 @@ from app.models import (
 )
 from app.services.access_schedule import full_speed_starts_at, schedule_for_user
 from app.services.filter_brands import unpack_brand_ids
+from app.services.filter_models import filter_model_pairs, group_models_by_brand
 from app.services.plans import effective_tier
 from app.services.subscription import is_subscription_active
 from app.services.trial import is_trial_active, trial_used
@@ -248,7 +249,18 @@ def get_user(session: Session, user_id: int) -> dict:
         Brand,
         {f.brand_id for f in filters if f.brand_id} | {i for f in filters for i in unpack_brand_ids(f.brand_ids)},
     )
-    model_names = _names(session, CarModel, {f.car_model_id for f in filters if f.car_model_id})
+    model_names = _names(session, CarModel, {m for f in filters for _, m in filter_model_pairs(f)})
+    pair_brands = {b for f in filters for b, _ in filter_model_pairs(f) if b and b not in brand_names}
+    if pair_brands:
+        brand_names = {**brand_names, **_names(session, Brand, pair_brands)}
+
+    def models_by_brand(item: UserFilter) -> list[tuple[str, list[str]]]:
+        many = sorted((i for i in unpack_brand_ids(item.brand_ids) if i in brand_names), key=lambda i: brand_names[i])
+        brands = [(i, brand_names[i]) for i in many] or (
+            [(item.brand_id, brand_names.get(item.brand_id, ""))] if item.brand_id else []
+        )
+        models = [(b, brand_names.get(b, ""), model_names[m]) for b, m in filter_model_pairs(item) if m in model_names]
+        return group_models_by_brand(brands, sorted(models, key=lambda x: (x[1].lower(), x[2].lower())))
 
     blocks = session.scalars(
         select(UserBlock).where(UserBlock.user_id == user.id).order_by(UserBlock.id)
@@ -358,6 +370,7 @@ def get_user(session: Session, user_id: int) -> dict:
                     brand_names=sorted(
                         brand_names[i] for i in unpack_brand_ids(item.brand_ids) if i in brand_names
                     ),
+                    models_by_brand=models_by_brand(item),
                 ),
             }
             for item in filters

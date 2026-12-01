@@ -157,12 +157,15 @@ def test_single_brand_with_model_and_model_rules(env) -> None:
     ids = _ids(env[1])
     ok = client.post("/api/v1/me/filters", json={"brand_ids": [ids["Toyota"]], "model_id": ids["model:Camry"]})
     assert ok.status_code == 201 and ok.json()["model_name"] == "Camry"
+    assert ok.json()["models"] == [{"id": ids["model:Camry"], "name": "Camry", "brand_id": ids["Toyota"]}]
+    # С 01.12.2026 (задача 102) модель можно и при нескольких марках — у своей марки.
     two = client.post(
         "/api/v1/me/filters", json={"brand_ids": [ids["Toyota"], ids["Lexus"]], "model_id": ids["model:Camry"]}
     )
-    assert two.status_code == 422 and two.json()["detail"]["field"] == "model_id"
+    assert two.status_code == 201 and two.json()["model_id"] is None
+    assert [m["name"] for m in two.json()["models"]] == ["Camry"]
     alien = client.post("/api/v1/me/filters", json={"brand_ids": [ids["Lexus"]], "model_id": ids["model:Camry"]})
-    assert alien.status_code == 422
+    assert alien.status_code == 422 and alien.json()["detail"]["field"] == "model_ids"
 
 
 @pytest.mark.parametrize(
@@ -390,7 +393,7 @@ def test_preview_counts_like_pushes(env) -> None:
 
     with Factory() as s:
         spec = pf.validate_spec(
-            s, brand_ids=[ids["Toyota"]], model_id=None, year_from=None, year_to=None, max_age_years=None,
+            s, brand_ids=[ids["Toyota"]], model_ids=[], year_from=None, year_to=None, max_age_years=None,
             mileage_max_km=None, price_max_usd=None, below_market_percent=10, region=None, fuel_groups=[],
         )
         result = pf.preview(s, spec, now=now)
@@ -441,7 +444,7 @@ def test_price_range_from_site_seen_in_bot_and_preview(env) -> None:
     ok = _listing(Factory, "ok", price=8_000, observed=now - timedelta(hours=1))
     with Factory() as s:
         spec = pf.validate_spec(
-            s, brand_ids=[ids["Toyota"]], model_id=None, year_from=None, year_to=None, max_age_years=None,
+            s, brand_ids=[ids["Toyota"]], model_ids=[], year_from=None, year_to=None, max_age_years=None,
             mileage_max_km=None, price_max_usd=None, price_min_usd=5000, below_market_percent=None,
             region=None, fuel_groups=[],
         )
@@ -463,3 +466,110 @@ def test_deal_usd_from_site(env) -> None:
     assert body["summary"].endswith("ниже рынка на 10%+ · выгода от $1 500")
     (in_bot,) = botdb.list_filters(32)
     assert in_bot.below_market_min_usd == 1500
+
+
+# --- несколько моделей (задача 102) -------------------------------------------------------
+
+
+def _add_corolla(Factory) -> int:
+    with Factory() as s:
+        toyota = s.scalar(select(Brand.id).where(Brand.name == "Toyota"))
+        model = CarModel(brand_id=toyota, name="Corolla")
+        s.add(model)
+        s.commit()
+        return model.id
+
+
+def test_several_models_by_brand_from_site_seen_in_bot(env) -> None:
+    client = _login(env, 33)
+    _, Factory, _ = env
+    corolla = _add_corolla(Factory)
+    ids = _ids(Factory)
+    payload = {"brand_ids": [ids["Toyota"], ids["Lexus"]], "model_ids": [corolla, ids["model:Camry"]]}
+    response = client.post("/api/v1/me/filters", json=payload)
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert [m["name"] for m in body["models"]] == ["Camry", "Corolla"]
+    assert body["model_id"] is None and body["summary"] == "Lexus, Toyota Camry / Corolla"
+    with Factory() as s:
+        row = s.scalar(select(UserFilter).where(UserFilter.id == body["id"]))
+        assert row.car_model_id is None and row.car_model_ids == f"{ids['Toyota']}:{ids['model:Camry']},{ids['Toyota']}:{corolla}"
+    (in_bot,) = botdb.list_filters(33)
+    assert [m.name for m in in_bot.models] == ["Camry", "Corolla"]
+    # Тот же набор в другом порядке — дубль.
+    again = client.post("/api/v1/me/filters", json={**payload, "model_ids": [ids["model:Camry"], corolla]})
+    assert again.status_code == 409 and again.json()["detail"]["code"] == "duplicate"
+    assert client.get("/api/v1/me/filters").json()["max_models"] == 10
+
+
+def test_legacy_single_model_row_reads_as_list_of_one_and_is_duplicate(env) -> None:
+    client = _login(env, 34)
+    ids = _ids(env[1])
+    # Как сохранял бот до задачи 102: brand_id + car_model_id, без car_model_ids.
+    botdb.create_filter(
+        34, brand_id=ids["Toyota"], car_model_id=ids["model:Camry"], year_from=None, year_to=None,
+        mileage_max_km=None, price_max_usd=15000.0, below_market_only=False,
+    )
+    (item,) = client.get("/api/v1/me/filters").json()["items"]
+    assert item["model_id"] == ids["model:Camry"] and item["model_name"] == "Camry"
+    assert item["models"] == [{"id": ids["model:Camry"], "name": "Camry", "brand_id": ids["Toyota"]}]
+    assert item["summary"] == "Toyota Camry · до $15 000"
+    duplicate = client.post(
+        "/api/v1/me/filters",
+        json={"brand_ids": [ids["Toyota"]], "model_ids": [ids["model:Camry"]], "price_max_usd": 15000},
+    )
+    assert duplicate.status_code == 409
+
+
+def test_model_rules(env) -> None:
+    client = _login(env, 35)
+    ids = _ids(env[1])
+    no_brand = client.post("/api/v1/me/filters", json={"model_ids": [ids["model:Camry"]]})
+    assert no_brand.status_code == 422 and no_brand.json()["detail"]["field"] == "model_ids"
+    too_many = client.post("/api/v1/me/filters", json={"brand_ids": [ids["Toyota"]], "model_ids": list(range(1, 12))})
+    assert too_many.status_code == 422
+
+
+def test_preview_counts_by_model_set(env) -> None:
+    _, Factory, _ = env
+    now = _now()
+    corolla = _add_corolla(Factory)
+    camry = _listing(Factory, "camry", price=9_000, observed=now - timedelta(hours=1))
+    lexus = _listing(Factory, "lexus", price=9_000, observed=now - timedelta(hours=2), brand="Lexus")
+    other = _listing(Factory, "corolla", price=9_000, observed=now - timedelta(hours=3))
+    with Factory() as s:
+        s.get(Listing, other).car_model_id = corolla
+        s.commit()
+    ids = _ids(Factory)
+
+    def total(brands, models):
+        with Factory() as s:
+            spec = pf.validate_spec(
+                s, brand_ids=brands, model_ids=models, year_from=None, year_to=None, max_age_years=None,
+                mileage_max_km=None, price_max_usd=None, below_market_percent=None, region=None, fuel_groups=[],
+            )
+            return sorted(item["id"] for item in pf.preview(s, spec, now=now)["samples"])
+
+    toyota, lexus_id = ids["Toyota"], ids["Lexus"]
+    assert total([toyota], [ids["model:Camry"]]) == [camry]  # прежний вид: одна модель
+    assert total([toyota], [ids["model:Camry"], corolla]) == sorted([camry, other])
+    assert total([toyota, lexus_id], [ids["model:Camry"]]) == sorted([camry, lexus])  # Lexus — любой
+    assert total([toyota, lexus_id], [ids["model:Camry"], ids["model:RX"]]) == sorted([camry, lexus])
+
+
+def test_admin_card_shows_models_like_bot(env) -> None:
+    from app.services.admin_users import get_user
+
+    client = _login(env, 36)
+    _, Factory, _ = env
+    corolla = _add_corolla(Factory)
+    ids = _ids(Factory)
+    client.post("/api/v1/me/filters", json={"brand_ids": [ids["Toyota"], ids["Lexus"]], "model_ids": [corolla]})
+    botdb.create_filter(
+        36, brand_id=ids["Toyota"], car_model_id=ids["model:Camry"], year_from=None, year_to=None,
+        mileage_max_km=None, price_max_usd=None, below_market_only=False,
+    )
+    with Factory() as s:
+        user_id = s.scalar(select(BotUser.id).where(BotUser.telegram_id == 36))
+        labels = [f["label"] for f in get_user(s, user_id)["filters"]]
+    assert labels == ["Lexus, Toyota Corolla", "Toyota Camry"]
