@@ -432,6 +432,10 @@ class Settings(BaseSettings):
     # fresh-обхода mashina — столько страниц «последние 100 по upped_at» по всем
     # маркам (fresh идёт по created_at и поднятые старые не видит). 0 — выключено.
     mashina_ups_fresh_pages: int = 1
+    # Первый «ups» после старта бота или ночной паузы (перерыв дольше двух циклов
+    # BOT_FRESH_INTERVAL_MINUTES): 100 поднятий ≈ 3 ч днём, за ночь их больше —
+    # берём столько страниц, дальше снова mashina_ups_fresh_pages.
+    mashina_ups_catchup_pages: int = 5
     mashina_fuel_full_enabled: bool = True
     full_scan_brand_pause_seconds: int = 60
     full_scan_page_size: int = 100

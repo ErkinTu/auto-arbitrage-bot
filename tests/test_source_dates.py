@@ -302,6 +302,32 @@ def test_refresh_mashina_ups_survives_source_error() -> None:
     assert report.failed is True and report.requests == 0
 
 
+def test_ups_catchup_pages_after_start_pause_or_failure(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from app.bot import poller
+
+    settings = SimpleNamespace(
+        mashina_ups_fresh_pages=1, mashina_ups_catchup_pages=5, bot_fresh_interval_minutes=10
+    )
+    monkeypatch.setattr(poller, "_ups_last_ok", None)
+    assert poller._ups_pages(settings, now=1000.0) == 5  # старт процесса
+    monkeypatch.setattr(poller, "_ups_last_ok", 1000.0)
+    assert poller._ups_pages(settings, now=1000.0 + 11 * 60) == 1  # следующий цикл
+    assert poller._ups_pages(settings, now=1000.0 + 8 * 3600) == 5  # после ночи
+
+    # Удачная досверка отмечает время, неудачная — нет (следующий цикл догоняет).
+    session, source = _mashina_session()
+    monkeypatch.setattr(poller, "_ups_last_ok", None)
+    poller._refresh_mashina_ups(session, FakeUpsParser([], fail=True), source.id, 5)
+    assert poller._ups_last_ok is None
+    parser = FakeUpsParser([])
+    poller._refresh_mashina_ups(session, parser, source.id, 5)
+    assert poller._ups_last_ok is not None
+    assert poller._ups_pages(settings) == 1
+    assert parser.calls == [1]
+
+
 class DatedCardParser(FakeCardParser):
     def __init__(self, created: int, updated: int) -> None:
         super().__init__(gone_ids=set())
