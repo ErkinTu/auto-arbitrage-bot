@@ -181,27 +181,50 @@ def rebuild_stats_if_due(last_rebuild_at: datetime | None) -> datetime | None:
     return now
 
 
-def mashina_fuel_labeling_if_due(last_run_date: date | None) -> date | None:
-    """Раз в локальные сутки, ночью: полная разметка топлива mashina.
+def _in_night_labeling_window(settings) -> bool:
+    """Окно ночной разметки mashina: [full_scan_hour, bot_active_start_hour) по SCHEDULER_TIMEZONE."""
+    hour = local_now(settings.scheduler_timezone).hour
+    return settings.full_scan_hour <= hour < settings.bot_active_start_hour
 
-    Только между `full_scan_hour` и началом окна бота: прогон ~20 минут, и
-    рестарт worker-а днём не должен на столько задерживать напоминания.
-    Возвращает дату запуска (или None — не время / уже было сегодня).
+
+def mashina_labeling_if_due(last_run_date: date | None) -> date | None:
+    """Раз в локальные сутки, ночью: полная разметка mashina по спискам API —
+    топливо, привод, растаможка (каждая ~10–20 мин).
+
+    Шаги независимы (ревью задачи 86, 01.12.2026):
+    - у каждого свой выключатель (`MASHINA_FUEL|DRIVE|CUSTOMS_FULL_ENABLED`);
+    - у каждого свой try: сбой одного не отменяет остальные и не ведёт к
+      повтору всей цепочки каждую минуту;
+    - окно проверяется ПЕРЕД каждым шагом: цепочка, начатая в 07:50 после
+      субботнего full-scan, не держит основной цикл worker-а (пересчёт
+      статистики, напоминания, платежи) после начала окна бота — оставшиеся
+      шаги пропускаются до следующей ночи.
+    Дата прохода ставится в любом случае, если окно было открыто на старте.
+    Возвращает её (или None — не время / уже было сегодня / всё выключено).
     """
     settings = get_settings()
-    if not settings.mashina_fuel_full_enabled:
+    steps = (
+        ("fuel", settings.mashina_fuel_full_enabled, run_mashina_fuel_labeling),
+        ("drive", settings.mashina_drive_full_enabled, run_mashina_drive_labeling),
+        ("customs", settings.mashina_customs_full_enabled, run_mashina_customs_labeling),
+    )
+    if not any(enabled for _name, enabled, _run in steps):
         return None
-    now = local_now(settings.scheduler_timezone)
-    today = now.date()
+    today = local_now(settings.scheduler_timezone).date()
     if last_run_date == today:
         return None
-    if not settings.full_scan_hour <= now.hour < settings.bot_active_start_hour:
+    if not _in_night_labeling_window(settings):
         return None
-    run_mashina_fuel_labeling()
-    if settings.mashina_drive_full_enabled:
-        run_mashina_drive_labeling()
-    if settings.mashina_customs_full_enabled:
-        run_mashina_customs_labeling()
+    for name, enabled, run in steps:
+        if not enabled:
+            continue
+        if not _in_night_labeling_window(settings):
+            logger.info("mashina %s labeling (full) skipped: night window is over, next run tomorrow", name)
+            continue
+        try:
+            run()
+        except Exception:
+            logger.exception("mashina %s labeling (full) failed", name)
     return today
 
 
@@ -660,7 +683,7 @@ def main() -> None:
     last_same_car_at: datetime | None = None
     last_rebuild_at: datetime | None = None
     last_maintenance_date: date | None = None
-    last_fuel_label_date: date | None = None
+    last_mashina_label_date: date | None = None
     last_reminder_date: date | None = None
     while True:
         try:
@@ -670,11 +693,11 @@ def main() -> None:
         except Exception:
             logger.exception("weekend full scan cycle failed")
         try:
-            fuel_date = mashina_fuel_labeling_if_due(last_fuel_label_date)
-            if fuel_date is not None:
-                last_fuel_label_date = fuel_date
+            label_date = mashina_labeling_if_due(last_mashina_label_date)
+            if label_date is not None:
+                last_mashina_label_date = label_date
         except Exception:
-            logger.exception("mashina fuel labeling failed")
+            logger.exception("mashina labeling failed")
         try:
             # До пересчета статистики, чтобы дневные агрегаты не включали зависшие.
             ran_date = lalafo_maintenance_if_due(last_maintenance_date)
