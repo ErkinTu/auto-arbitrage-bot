@@ -7,6 +7,16 @@
 
 ---
 
+## ✅ Задача 86 (ПЛАН 23.11.2026): растаможка mashina + привод — сделано 01.12.2026, не выкачено
+
+Строка 86 плана 23.11 (её таблица пока не закоммичена — живёт в рабочей копии): ✅ сделано
+в `feature/mashina-customs` (от `fix/daily-stats-rebuild` + влит `feature/mashina-drive`):
+растаможка по спискам API `is_customs_cleared` (~67 % активных mashina, остальные — продавец не
+указал), `cli.py customs-backfill`; привод сведён. После выката — `drive-backfill`,
+`customs-backfill`, `rebuild-stats` (`DEPLOY.md § Разовые бэкфиллы`). Остаётся: влить ветку в
+`feature/confidence-badge` и прочие рабочие ветки (с `feature/access-matrix` и
+`feature/push-deal-usd` сливается — см. `docs/CHANGELOG.md § 2026-12-01`).
+
 ## 🆕 ПЛАН 18.11.2026: сайт, точность, дубли, поиск, проверка авто — от лёгкого к сложному
 
 Источники: документы заказчика (`docks/`), разбор — `docks/analysis/00…22_*.md` (свод решений — `22_план_задач_решения_владельца.md`).

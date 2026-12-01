@@ -440,7 +440,8 @@ def market_estimate(
     if mileage is not None:
         conditions.append(DailyMarketStat.mileage_bucket == mileage_bucket(mileage))
     # По растаможке НЕ делим: это артефакт источника, а не сегмент рынка. mashina.kg
-    # поле не отдаёт вовсе (весь её парк — customs_status='unknown'), lalafo парсит
+    # поле в ленте не отдаёт (до задачи 86, 12.2026, весь её парк был 'unknown';
+    # теперь размечен по спискам API, ~2/3 парка), lalafo парсит
     # «Растаможку» → её объявления с 'cleared' сравнивались лишь с другими lalafo-
     # 'cleared' (~11% парка) и были отрезаны от 42k mashina: 64% таких объявлений не
     # набирали min_samples и молча не попадали в рассылку (у всех фильтров включён

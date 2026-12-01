@@ -200,6 +200,8 @@ def mashina_fuel_labeling_if_due(last_run_date: date | None) -> date | None:
     run_mashina_fuel_labeling()
     if settings.mashina_drive_full_enabled:
         run_mashina_drive_labeling()
+    if settings.mashina_customs_full_enabled:
+        run_mashina_customs_labeling()
     return today
 
 
@@ -219,6 +221,27 @@ def run_mashina_drive_labeling():
     logger.log(
         logging.WARNING if report.failed else logging.INFO,
         "mashina drive labeling (full): requests=%s seen=%s updated=%s failed=%s",
+        report.requests, report.seen, report.updated, report.failed,
+    )
+    return report
+
+
+def run_mashina_customs_labeling():
+    """Полная разметка растаможки mashina (worker ночью после привода, `cli.py customs-backfill`)."""
+    from app.services.customs_labeling import label_mashina_customs
+
+    settings = get_settings()
+    with SessionLocal() as session:
+        source = get_or_create_source(session, "mashina.kg", settings.mashina_api_url)
+        session.commit()
+        parser = MashinaParser()
+        try:
+            report = label_mashina_customs(session, parser, source.id, max_pages=None)
+        finally:
+            parser.close()
+    logger.log(
+        logging.WARNING if report.failed else logging.INFO,
+        "mashina customs labeling (full): requests=%s seen=%s updated=%s failed=%s",
         report.requests, report.seen, report.updated, report.failed,
     )
     return report

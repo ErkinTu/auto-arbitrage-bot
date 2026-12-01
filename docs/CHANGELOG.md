@@ -8,6 +8,56 @@
 ---
 
 <<<<<<< ours
+## 2026-12-01 — растаможка mashina по спискам API; привод сведён (задача 86, ветка `feature/mashina-customs`)
+
+Ветка от прод-ветки `fix/daily-stats-rebuild`, в неё влит `feature/mashina-drive`
+(привод, запись 2026-11-10 ниже). Не выкачено.
+
+Проблема: в ленте API mashina растаможки нет — у всего её парка
+`customs_status='unknown'`, фильтр «Растаможка» на сайте (`customs=cleared|not_cleared`),
+`/estimate?customs_status=…` и когорты `daily_market_stats` по растаможке видели только lalafo.
+
+Нашли фильтр: в карточке (`…/ads/{slug}/detail`) атрибут `is_customs_cleared`
+(«Растаможен в КР», `data_type=boolean`), и API списков по нему фильтрует. Замер
+01.12.2026 (14 запросов, заголовки парсера):
+
+| `groups[].attributes` | total |
+|---|---|
+| без фильтра | 54 324 |
+| `{"is_customs_cleared": {"in": true}}` | 28 907 |
+| `{"is_customs_cleared": {"in": false}}` | 7 753 |
+| `{"is_customs_cleared": {"in": [true]}}` | 0 (массив не понимает) |
+| `{"is_customs_cleared": {"eq": true}}` | 54 324 (оператор игнорируется) |
+| `customs`/`"true"` строкой | 0 |
+
+`true + false` = 36 660 из 54 324 (67 %) — у остальных атрибут не заполнен, они
+остаются `unknown`. По одной карточке из каждого списка — `value_boolean` совпал.
+
+Выбор — списки, а не карточка: полный проход ~370 запросов (≈ 290 + 78 страниц
+по 100) против ~54 тыс. карточек по ~5 КБ; свежая разметка — 2 запроса за цикл
+бота. Карточка на новые объявления дала бы и прочие поля (состояние, цвет), но это
+отдельная задача; для растаможки списков хватает.
+
+- `services/customs_labeling.py` — как `drive_labeling`: `true → cleared`,
+  `false → not_cleared` (значения те же, что у lalafo); свежая (1 страница на
+  значение) — бот после обхода mashina, до волны; полная — worker ночью сразу
+  после привода; `cli.py customs-backfill`. Коммит после каждой страницы.
+  Продавец сменил значение — полный проход перезапишет; снял совсем — метка остаётся.
+- `MashinaParser.fetch_attribute_page` принимает булево (уходит JSON-ом `true`/`false`).
+- **Синк не затирает растаможку `unknown`-ом** (`sync._set_current_fields`): ни
+  mashina (в ленте поля нет), ни lalafo (обход без карточки). Снимок в истории цен
+  берёт текущую метку объявления.
+- Настройки: `MASHINA_CUSTOMS_FRESH_PAGES=1` (0 — выкл. в боте),
+  `MASHINA_CUSTOMS_FULL_ENABLED=true`; в `.env.example` заодно описаны и `MASHINA_DRIVE_*`.
+- Влияние на оценку: `daily_market_stats` и так делится по `customs_status`, а
+  `market_average`/`market_estimate`/графики складывают ряды взвешенно по числу
+  образцов — средняя «ниже рынка» не меняется (деления по растаможке в боте по-прежнему
+  нет). Сдвинутся лишь приближённые медианы (взвешенное среднее медиан рядов) —
+  на сотые доли.
+- Тесты `tests/test_mashina_customs.py` (5).
+- **При выкате:** один раз `cli.py drive-backfill </dev/null`, затем
+  `cli.py customs-backfill </dev/null`, затем `rebuild-stats` (`DEPLOY.md § Разовые бэкфиллы`).
+
 ## 2026-11-21 — основа пожизненного доступа «Основатель» (2 000 мест)
 
 Ветка `feature/lifetime-seats`, не выкачено, продажа выключена флагом. Таблица `lifetime_seats`,

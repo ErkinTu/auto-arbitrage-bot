@@ -80,7 +80,7 @@ class MashinaParser(ParserAdapter):
     def fetch_attribute_page(
         self,
         slug: str,
-        value: str,
+        value: str | bool,
         *,
         page: int,
         size: int = 100,
@@ -88,8 +88,10 @@ class MashinaParser(ParserAdapter):
         order: str = "desc",
     ) -> FetchPage:
         """Страница объявлений с ОДНИМ значением атрибута (`fuel_type`,
-        `drive_type`), без фильтра по марке — для разметки того, чего нет в
-        ленте (`services/fuel_labeling.py`, `services/drive_labeling.py`)."""
+        `drive_type`, булев `is_customs_cleared`), без фильтра по марке — для
+        разметки того, чего нет в ленте (`services/fuel_labeling.py`,
+        `services/drive_labeling.py`, `services/customs_labeling.py`). Булево
+        значение уходит JSON-ом как `true`/`false` — так API его и понимает."""
         attributes = {slug: {"in": value}}
         params: dict[str, Any] = {
             "category_id": 1,
