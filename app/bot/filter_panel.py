@@ -830,19 +830,23 @@ def parse_years(text: str) -> dict | None:
 def parse_amount(text: str, maximum: int) -> int | None:
     """Число из «150000», «150 000», «150к», «1.5к», «$15k», «до 15 000 км»; None — не разобрали.
 
-    Точка/запятая с 1–2 цифрами после неё при «к» — дробь («1.5к» = 1 500, «2,25к» = 2 250);
-    иначе это разделитель тысяч («15.000» = 15 000)."""
+    С «к» точка/запятая — только дробь с 1–2 цифрами («1.5к» = 1 500, «2,25к» = 2 250).
+    Без «к» — только разделитель тысяч группами по три цифры («15.000» = 15 000,
+    «150.000 км»). Остальное («1.5», «1.555к», «1..5к») — None: пусть человек
+    перепишет, а не получит молча $15 или $1,5 млн."""
     match = _AMOUNT_RE.match(text or "")
     if match is None:
         return None
     raw = re.sub(r"\s", "", match.group(1))
-    if match.group(2) and (frac := re.fullmatch(r"(\d+)[.,](\d{1,2})", raw)):
-        value = int(frac.group(1)) * 1000 + int(frac.group(2).ljust(3, "0"))
-        return value if 0 < value <= maximum else None
-    digits = re.sub(r"[.,]", "", raw)
-    if not digits.isdigit():
-        return None
-    value = int(digits) * (1000 if match.group(2) else 1)
+    if match.group(2):
+        frac = re.fullmatch(r"(\d+)(?:[.,](\d{1,2}))?", raw)
+        if frac is None:
+            return None
+        value = int(frac.group(1)) * 1000 + int((frac.group(2) or "0").ljust(3, "0"))
+    else:
+        if not re.fullmatch(r"\d+|\d{1,3}(?:[.,]\d{3})+", raw):
+            return None
+        value = int(re.sub(r"[.,]", "", raw))
     return value if 0 < value <= maximum else None
 
 
