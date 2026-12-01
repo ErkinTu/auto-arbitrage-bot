@@ -828,11 +828,18 @@ def parse_years(text: str) -> dict | None:
 
 
 def parse_amount(text: str, maximum: int) -> int | None:
-    """Число из «150000», «150 000», «150к», «$15k», «до 15 000 км»; None — не разобрали."""
+    """Число из «150000», «150 000», «150к», «1.5к», «$15k», «до 15 000 км»; None — не разобрали.
+
+    Точка/запятая с 1–2 цифрами после неё при «к» — дробь («1.5к» = 1 500, «2,25к» = 2 250);
+    иначе это разделитель тысяч («15.000» = 15 000)."""
     match = _AMOUNT_RE.match(text or "")
     if match is None:
         return None
-    digits = re.sub(r"[\s.,]", "", match.group(1))
+    raw = re.sub(r"\s", "", match.group(1))
+    if match.group(2) and (frac := re.fullmatch(r"(\d+)[.,](\d{1,2})", raw)):
+        value = int(frac.group(1)) * 1000 + int(frac.group(2).ljust(3, "0"))
+        return value if 0 < value <= maximum else None
+    digits = re.sub(r"[.,]", "", raw)
     if not digits.isdigit():
         return None
     value = int(digits) * (1000 if match.group(2) else 1)

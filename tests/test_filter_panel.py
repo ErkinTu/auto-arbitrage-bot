@@ -782,3 +782,17 @@ def test_text_search_on_brand_step_opens_models_of_found_model(flow) -> None:
     assert typed.deleted and data["step"] == fp.STEP_MODEL
     assert data["draft"]["models"] == [[1, 10, "Camry"]] and data["draft"]["brand_ids"] == [1]
     assert "✅ Добавил Toyota Camry." in bot.edits[-1][1]
+
+
+def test_parse_amount_decimal_thousands():
+    """«1.5к» = 1 500, а не 15 000 (решение владельца 01.12.2026); «15.000» — разделитель тысяч."""
+    from app.bot.filter_panel import parse_amount, parse_price_range
+
+    assert parse_amount("1.5к", 5_000_000) == 1500
+    assert parse_amount("1,5к", 5_000_000) == 1500
+    assert parse_amount("2.25k", 5_000_000) == 2250
+    assert parse_amount("$1.5к", 5_000_000) == 1500
+    assert parse_amount("15.000", 5_000_000) == 15000
+    assert parse_amount("1.500к", 5_000_000) == 1_500_000
+    assert parse_amount("15к", 5_000_000) == 15000
+    assert parse_price_range("1.5к-3к") == {"price_min_usd": 1500, "price_max_usd": 3000}
