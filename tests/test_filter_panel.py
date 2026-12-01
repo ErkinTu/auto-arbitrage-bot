@@ -793,6 +793,23 @@ def test_parse_amount_decimal_thousands():
     assert parse_amount("2.25k", 5_000_000) == 2250
     assert parse_amount("$1.5к", 5_000_000) == 1500
     assert parse_amount("15.000", 5_000_000) == 15000
-    assert parse_amount("1.500к", 5_000_000) == 1_500_000
     assert parse_amount("15к", 5_000_000) == 15000
+    assert parse_amount("15,000", 5_000_000) == 15000
+    assert parse_amount("1.500.000", 5_000_000) == 1_500_000
     assert parse_price_range("1.5к-3к") == {"price_min_usd": 1500, "price_max_usd": 3000}
+
+
+@pytest.mark.parametrize("text", ["1.5", "12.5", "1.555к", "1.500к", "1..5к", "1.5000", "15.00", "1.5к.5", ","])
+def test_parse_amount_rejects_ambiguous_decimals(text: str) -> None:
+    """Дробь без «к» и 3+ цифры после точки при «к» — не угадываем, просим переписать."""
+    assert fp.parse_amount(text, 5_000_000) is None
+    assert fp.parse_price_range(text) is None
+
+
+def test_parse_amount_mileage_thousands() -> None:
+    assert fp.parse_amount("150.000 км", fp.MAX_MILEAGE_KM) == 150000
+    assert fp.parse_amount("150,000км", fp.MAX_MILEAGE_KM) == 150000
+    assert fp.parse_amount("150 000 км", fp.MAX_MILEAGE_KM) == 150000
+    assert fp.parse_amount("1.200.000 км", fp.MAX_MILEAGE_KM) == 1200000
+    assert fp.parse_amount("150.5к км", fp.MAX_MILEAGE_KM) == 150500
+    assert fp.parse_amount("150.5 км", fp.MAX_MILEAGE_KM) is None
