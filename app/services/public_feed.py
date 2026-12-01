@@ -41,7 +41,7 @@ from app.services.normalizer import MAX_PLAUSIBLE_PRICE_USD, MIN_PLAUSIBLE_PRICE
 from app.services.regions import REGION_LABELS, is_foreign, region_matches, region_of
 from app.services.sources import listing_public_url
 from app.services.specs import group_labels, spec_group
-from app.services.stats import mileage_bucket, plausible_mileage
+from app.services.stats import merge_customs_split, mileage_bucket, plausible_mileage
 
 logger = logging.getLogger(__name__)
 
@@ -276,6 +276,7 @@ def _latest_stat_rows(
             S.brand_id,
             S.car_model_id,
             S.year,
+            S.generation_id,
             S.mileage_bucket,
             S.stat_date,
             S.avg_price_usd,
@@ -312,7 +313,13 @@ def _latest_stat_rows(
 
 
 def _group_spread(group: list, total: int) -> float | None:
-    """(max − min) / средняя, взвешенно по образцам строк; None — считать нечем."""
+    """(max − min) / средняя, взвешенно по образцам строк; None — считать нечем.
+
+    Строки, различающиеся только растаможкой, сначала сливаются
+    (`stats.merge_customs_split`): иначе разметка растаможки mashina (задача 86)
+    дробила бы группы и искусственно сужала разброс → завышала «достоверность».
+    """
+    group = merge_customs_split(group, key=lambda row: (row.generation_id, row.mileage_bucket, row.stat_date))
     parts = [
         (float(row.max_price_usd) - float(row.min_price_usd)) / float(row.avg_price_usd) * row.sample_count
         for row in group
