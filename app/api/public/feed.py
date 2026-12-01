@@ -10,15 +10,16 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
 from sqlalchemy.orm import Session
 
 from app.api.roles import current_viewer
 from app.core.cache import cached_call
 from app.core.config import get_settings
+from app.core.ratelimit import client_ip
 from app.db.session import get_session
 from app.schemas import PublicDescription, PublicFeedCount, PublicFeedFacets, PublicFeedHistograms, PublicFeedPage, PublicListing, PublicListingDetail, PublicMedia
-from app.services import public_ids
+from app.services import numeric_links, public_ids
 from app.services.regions import REGION_LABELS
 from app.services.specs import SPEC_GROUPS, raw_values_for
 from app.services.access_matrix import can
@@ -60,10 +61,19 @@ def _int_list(raw: str | None, *, name: str, max_items: int = 20) -> list[int]:
 
 def listing_ref(
     listing_id: Annotated[str, Path(max_length=24, description="публичный id (Sqids) или, пока, число")],
+    request: Request,
+    session: Session = Depends(get_session),
 ) -> int:
-    """id объявления из адреса: `/listings/Q041bg` (и старое `/listings/345153`)."""
+    """id объявления из адреса: `/listings/Q041bg` (и старое `/listings/345153`).
+
+    Число — только для объявлений, отправленных ботом, и в пределах суточного
+    лимита с IP (задача 97, `services/numeric_links.py`); иначе 404, как у
+    несуществующего."""
     value = public_ids.decode(listing_id)
-    if value is None:
+    if value is None or (
+        numeric_links.is_numeric(listing_id)
+        and not numeric_links.allow_link(session, value, client_ip(request.scope), path=request.url.path)
+    ):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Объявление не найдено")
     return value
 
@@ -71,15 +81,22 @@ def listing_ref(
 ListingRef = Annotated[int, Depends(listing_ref)]
 
 
-def _ref_list(raw: str, *, name: str, max_items: int) -> list[int]:
-    """Избранное: id через запятую — публичные или числовые вперемешку."""
+def _ref_list(raw: str, *, name: str, max_items: int, ip: str) -> list[int]:
+    """Избранное: id через запятую — публичные или числовые вперемешку.
+
+    Числовые (старое избранное сайта, до перевода на публичный id) — в пределах
+    суточного потолка с IP; лишние молча выпадают (задача 97)."""
     parts = [part.strip() for part in raw.split(",") if part.strip()]
     if len(parts) > max_items:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"{name}: не больше {max_items}")
     values = [public_ids.decode(part) for part in parts]
     if any(value is None for value in values):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"{name}: неверный id")
-    return list(dict.fromkeys(values))  # type: ignore[arg-type]
+    unique = list(dict.fromkeys(values))
+    numeric = list(dict.fromkeys(v for part, v in zip(parts, values) if numeric_links.is_numeric(part)))
+    by_public = {v for part, v in zip(parts, values) if not numeric_links.is_numeric(part)}
+    allowed = numeric_links.allow_ids([v for v in numeric if v not in by_public], ip)  # type: ignore[misc]
+    return [v for v in unique if v in by_public or v in allowed]  # type: ignore[misc]
 
 
 def _str_list(raw: str | None, *, max_items: int = 20) -> list[str]:
@@ -175,6 +192,9 @@ def get_feed(
 ) -> dict:
     limit = min(limit, get_settings().public_feed_max_limit)
     near_id = public_ids.decode(near) if near else None
+    # Число в `near` — тот же перебор базы; сайт шлёт только публичный id (задача 97).
+    if near and numeric_links.is_numeric(near) and numeric_links.strict():
+        near_id = None
     if near and near_id is None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "near: неверный id")
     try:
@@ -241,13 +261,14 @@ def get_best(
 @router.get("/listings", response_model=list[PublicListing])
 def get_listings(
     ids: Annotated[str, Query(max_length=600, description="id через запятую, до 50")],
+    request: Request,
     session: Session = Depends(get_session),
 ) -> list[dict]:
     """Избранное: и активные, и снятые — снятые фронт показывает тусклыми.
     Запрошенные id отмечаем для проверки «не снято ли» (services/liveness.py)."""
     from app.services.liveness import watch
 
-    id_list = _ref_list(ids, name="ids", max_items=50)
+    id_list = _ref_list(ids, name="ids", max_items=50, ip=client_ip(request.scope))
     watch(session, id_list)
     return cached_call(
         "public.listings",

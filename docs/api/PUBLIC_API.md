@@ -103,6 +103,13 @@
 `public_id` (18.11.2026) — публичный id для адресов сайта (`/car/Q041bg`, Sqids, `services/public_ids.py`);
 null — выключено (`PUBLIC_ID_ALPHABET` пуст). Ручки `/listings/{id}`, `/description`, `/media`, `/similar`,
 `?ids=` и `near=` принимают и публичный id, и (пока, ~60 дней) числовой. `id` в ответе остаётся.
+**Числовой id с 01.12.2026 ограничен** (задача 97, `services/numeric_links.py`, при заданном
+`PUBLIC_ID_ALPHABET` и `NUMERIC_LINKS_STRICT=true`): `/listings/{число}` и её `/media`, `/description`,
+`/similar` — только если объявление отправлял бот (`sent_notifications`) и не больше
+`NUMERIC_LINK_DAILY_LIMIT`=30 обращений в сутки с IP (считаются и промахи), иначе 404; `?ids=` числами —
+без проверки бота, но не больше `NUMERIC_IDS_DAILY_LIMIT`=100 числовых id в сутки с IP (лишние молча
+выпадают); `near=` числом — 422. Журнал — logger `app.services.numeric_links`. Мобильному приложению —
+только `public_id`.
 `mileage_accounted` / `mileage_range` (18.11.2026) — учтён ли пробег: корзина статистики
 («50–100 тыс. км»); пробег не указан или выше 300 тыс. (верхняя корзина открыта) — `false`,
 сайт пишет «пробег не учтён» и красит бейдж серым.

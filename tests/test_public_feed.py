@@ -1007,7 +1007,99 @@ def test_listing_routes_accept_public_id(client, sqids_on) -> None:
     feed = http.get("/api/v1/public/feed").json()["items"][0]
     assert feed["public_id"] == pid
     assert http.get(f"/api/v1/public/listings/{pid}").json()["id"] == car.id
-    assert http.get(f"/api/v1/public/listings/{car.id}").status_code == 200
     assert http.get("/api/v1/public/listings/zzzzzzzzzz").status_code == 404
     assert [x["id"] for x in http.get(f"/api/v1/public/listings?ids={pid},{car.id}").json()] == [car.id]
     assert http.get(f"/api/v1/public/feed?sort=similar&near={pid}").status_code == 200
+
+
+# --- числовой id: только отправленные ботом, лимит с IP (задача 97) -----------------
+
+
+def _sent(Factory, listing_id: int) -> None:
+    from app.models import BotUser, SentNotification
+
+    with Factory() as s:
+        user = BotUser(telegram_id=700_000 + listing_id)
+        s.add(user)
+        s.flush()
+        s.add(SentNotification(user_id=user.id, listing_id=listing_id))
+        s.commit()
+
+
+def test_numeric_link_only_for_bot_sent(client, sqids_on, caplog) -> None:
+    from app.services.public_ids import encode
+
+    http, Factory, ids = client
+    with Factory() as s:
+        _stat(s, ids, avg="25000")
+        sent = _listing(s, ids)
+        other = _listing(s, ids)
+    _sent(Factory, sent.id)
+    with caplog.at_level("INFO", logger="app.services.numeric_links"):
+        got = http.get(f"/api/v1/public/listings/{sent.id}")
+        assert got.status_code == 200 and got.json()["public_id"] == encode(sent.id)
+        # Не отправлялось ботом — как несуществующее; части карточки — так же.
+        assert http.get(f"/api/v1/public/listings/{other.id}").status_code == 404
+        assert http.get(f"/api/v1/public/listings/{other.id}/similar").status_code == 404
+        assert http.get(f"/api/v1/public/listings/{other.id}/description").status_code == 404
+        assert http.get(f"/api/v1/public/listings/{other.id}/media").status_code == 404
+    assert "result=ok" in caplog.text and "result=not_sent" in caplog.text
+    # Публичный id — без ограничений.
+    assert http.get(f"/api/v1/public/listings/{encode(other.id)}").status_code == 200
+    assert http.get(f"/api/v1/public/listings/{encode(other.id)}/similar").status_code == 200
+    # near числом — не принимается.
+    assert http.get(f"/api/v1/public/feed?sort=similar&near={sent.id}").status_code == 422
+
+
+def test_numeric_link_daily_limit_per_ip(client, sqids_on, monkeypatch, caplog) -> None:
+    http, Factory, ids = client
+    monkeypatch.setattr(get_settings(), "numeric_link_daily_limit", 3)
+    with Factory() as s:
+        _stat(s, ids, avg="25000")
+        sent = _listing(s, ids)
+    _sent(Factory, sent.id)
+    # Попытки мимо (перебор) тоже съедают лимит.
+    assert http.get("/api/v1/public/listings/999998").status_code == 404
+    assert http.get(f"/api/v1/public/listings/{sent.id}").status_code == 200
+    assert http.get(f"/api/v1/public/listings/{sent.id}").status_code == 200
+    with caplog.at_level("WARNING", logger="app.services.numeric_links"):
+        assert http.get(f"/api/v1/public/listings/{sent.id}").status_code == 404
+    assert "result=limit" in caplog.text
+
+
+def test_numeric_ids_capped_per_ip(client, sqids_on, monkeypatch) -> None:
+    from app.services.public_ids import encode
+
+    http, Factory, ids = client
+    monkeypatch.setattr(get_settings(), "numeric_ids_daily_limit", 2)
+    with Factory() as s:
+        _stat(s, ids, avg="25000")
+        cars = [_listing(s, ids) for _ in range(4)]
+    # Старое избранное числами: бот не нужен, но не больше потолка в сутки.
+    first = http.get(f"/api/v1/public/listings?ids={cars[0].id},{cars[1].id},{cars[2].id}").json()
+    assert sorted(x["id"] for x in first) == sorted([cars[0].id, cars[1].id])
+    assert {x["public_id"] for x in first} == {encode(cars[0].id), encode(cars[1].id)}
+    # Потолок исчерпан: числа выпадают, публичные id — как всегда.
+    second = http.get(f"/api/v1/public/listings?ids={cars[2].id},{encode(cars[3].id)}").json()
+    assert [x["id"] for x in second] == [cars[3].id]
+
+
+def test_numeric_refs_open_when_not_strict(client, sqids_on, monkeypatch) -> None:
+    http, Factory, ids = client
+    monkeypatch.setattr(get_settings(), "numeric_links_strict", False)
+    with Factory() as s:
+        _stat(s, ids, avg="25000")
+        car = _listing(s, ids)
+    assert http.get(f"/api/v1/public/listings/{car.id}").status_code == 200
+    assert http.get(f"/api/v1/public/feed?sort=similar&near={car.id}").status_code == 200
+
+
+def test_numeric_refs_open_without_public_ids(client, monkeypatch) -> None:
+    """Публичный id выключен (пустой алфавит) — сайт ходит по числу, ограничений нет."""
+    http, Factory, ids = client
+    monkeypatch.setattr(get_settings(), "public_id_alphabet", "")
+    with Factory() as s:
+        _stat(s, ids, avg="25000")
+        car = _listing(s, ids)
+    assert http.get(f"/api/v1/public/listings/{car.id}").status_code == 200
+    assert [x["id"] for x in http.get(f"/api/v1/public/listings?ids={car.id}").json()] == [car.id]
