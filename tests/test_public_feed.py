@@ -1047,8 +1047,9 @@ def test_numeric_link_only_for_bot_sent(client, sqids_on, caplog) -> None:
     # Публичный id — без ограничений.
     assert http.get(f"/api/v1/public/listings/{encode(other.id)}").status_code == 200
     assert http.get(f"/api/v1/public/listings/{encode(other.id)}/similar").status_code == 200
-    # near числом — не принимается.
-    assert http.get(f"/api/v1/public/feed?sort=similar&near={sent.id}").status_code == 422
+    # near числом — не принимается: образца нет, обычная лента (не 422 — сайт шлёт и цифровой public_id).
+    assert http.get(f"/api/v1/public/feed?sort=similar&near={sent.id}").status_code == 200
+    assert http.get("/api/v1/public/feed?sort=similar&near=не-id").status_code == 422
 
 
 def test_numeric_link_daily_limit_per_ip(client, sqids_on, monkeypatch, caplog) -> None:
@@ -1094,6 +1095,22 @@ def test_numeric_refs_open_when_not_strict(client, sqids_on, monkeypatch) -> Non
     assert http.get(f"/api/v1/public/feed?sort=similar&near={car.id}").status_code == 200
 
 
+def test_site_header_forces_rule_when_not_strict(client, sqids_on, monkeypatch) -> None:
+    """NUMERIC_LINKS_STRICT=false (мобильное приложение на числах), но сайт шлёт
+    `X-Numeric-Strict: 1` — адрес `/car/<число>` на сайте не перебирается."""
+    http, Factory, ids = client
+    monkeypatch.setattr(get_settings(), "numeric_links_strict", False)
+    with Factory() as s:
+        _stat(s, ids, avg="25000")
+        sent = _listing(s, ids)
+        other = _listing(s, ids)
+    _sent(Factory, sent.id)
+    site = {"X-Numeric-Strict": "1"}
+    assert http.get(f"/api/v1/public/listings/{other.id}").status_code == 200  # приложение
+    assert http.get(f"/api/v1/public/listings/{other.id}", headers=site).status_code == 404
+    assert http.get(f"/api/v1/public/listings/{sent.id}", headers=site).status_code == 200
+
+
 def test_numeric_refs_open_without_public_ids(client, monkeypatch) -> None:
     """Публичный id выключен (пустой алфавит) — сайт ходит по числу, ограничений нет."""
     http, Factory, ids = client
@@ -1103,3 +1120,49 @@ def test_numeric_refs_open_without_public_ids(client, monkeypatch) -> None:
         car = _listing(s, ids)
     assert http.get(f"/api/v1/public/listings/{car.id}").status_code == 200
     assert [x["id"] for x in http.get(f"/api/v1/public/listings?ids={car.id}").json()] == [car.id]
+
+
+# --- публичный id из одних цифр (ревью задачи 97, 01.12.2026) ------------------------
+# В алфавите Sqids есть цифры: при этом алфавите encode(5300) == "731606",
+# encode(28364) == "759706". Такая строка — публичный id, если объявление есть.
+DIGIT_ALPHABET = "z9JjcfwGAR4tDdkslQXpL73TxV8vmNYOHISuUor6aMB0b1gnyPEC5FhqeWZ2Ki"
+
+
+@pytest.fixture(params=[True, False], ids=["strict", "lenient"])
+def digit_sqids(request, monkeypatch):
+    monkeypatch.setattr(get_settings(), "public_id_alphabet", DIGIT_ALPHABET)
+    monkeypatch.setattr(get_settings(), "numeric_links_strict", request.param)
+    return request.param
+
+
+def test_digit_public_id_is_public_not_number(client, digit_sqids, monkeypatch) -> None:
+    from app.services.public_ids import encode
+
+    assert encode(5300) == "731606" and encode(28364) == "759706"
+    http, Factory, ids = client
+    monkeypatch.setattr(get_settings(), "numeric_ids_daily_limit", 1)
+    with Factory() as s:
+        _stat(s, ids, avg="25000")
+        car = _listing(s, ids, id=5300)
+        shadow = _listing(s, ids, id=731606)  # тот же номер, что и публичный id машины 5300
+        other = _listing(s, ids, id=759706)  # его публичный id-строка — объявления 28364 нет
+    from app.services.public_ids import Ref, resolve
+
+    with Factory() as s:
+        assert resolve(s, "731606") == Ref(car.id, False)
+        assert resolve(s, "759706") == Ref(other.id, True)
+        assert resolve(s, "731605") == Ref(731605, True)
+    got = http.get("/api/v1/public/listings/731606")
+    assert got.status_code == 200 and got.json()["id"] == car.id and got.json()["public_id"] == "731606"
+    assert http.get("/api/v1/public/listings/731606/similar").status_code == 200
+    assert http.get("/api/v1/public/feed?sort=similar&near=731606").status_code == 200
+    # Избранное: цифровой публичный id — не число, суточный потолок чисел не тратит.
+    for _ in range(3):
+        assert [x["id"] for x in http.get("/api/v1/public/listings?ids=731606").json()] == [car.id]
+    # Каноничная строка, но такого объявления нет — это номер из базы, правила чисел.
+    numeric = http.get("/api/v1/public/listings/759706")
+    if digit_sqids:
+        assert numeric.status_code == 404  # бот не отправлял
+    else:
+        assert numeric.status_code == 200 and numeric.json()["id"] == other.id
+    assert shadow.id == 731606

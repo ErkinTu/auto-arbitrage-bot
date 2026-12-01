@@ -35,6 +35,18 @@ def _reset_api_limits():
     me_filters.reset_limits()
 
 
+@pytest.fixture(autouse=True)
+def _pin_public_ids(monkeypatch):
+    """Публичный id и строгий режим чисел (задача 97) — не из локального `.env`:
+    с заданным там PUBLIC_ID_ALPHABET старые тесты по числовому id падали бы 404.
+    По умолчанию публичный id выключен (числа принимаются); включают его тесты
+    сами (`sqids_on` в test_public_feed.py)."""
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "public_id_alphabet", "")
+    monkeypatch.setattr(get_settings(), "numeric_links_strict", True)
+
+
 @pytest.fixture()
 def lenient_best(monkeypatch):
     """Мягкий отбор «лучших» для тестов, которые проверяют не скоринг, а фильтры

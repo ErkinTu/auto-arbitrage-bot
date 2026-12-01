@@ -69,19 +69,25 @@ def listing_ref(
     Число — только для объявлений, отправленных ботом, и в пределах суточного
     лимита с IP (задача 97, `services/numeric_links.py`); иначе 404, как у
     несуществующего."""
-    value = public_ids.decode(listing_id)
-    if value is None or (
-        numeric_links.is_numeric(listing_id)
-        and not numeric_links.allow_link(session, value, client_ip(request.scope), path=request.url.path)
+    ref = public_ids.resolve(session, listing_id)
+    if ref is None or (
+        ref.numeric
+        and not numeric_links.allow_link(
+            session,
+            ref.id,
+            client_ip(request.scope),
+            path=request.url.path,
+            force=request.headers.get("x-numeric-strict") == "1",
+        )
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Объявление не найдено")
-    return value
+    return ref.id
 
 
 ListingRef = Annotated[int, Depends(listing_ref)]
 
 
-def _ref_list(raw: str, *, name: str, max_items: int, ip: str) -> list[int]:
+def _ref_list(session: Session, raw: str, *, name: str, max_items: int, ip: str) -> list[int]:
     """Избранное: id через запятую — публичные или числовые вперемешку.
 
     Числовые (старое избранное сайта, до перевода на публичный id) — в пределах
@@ -89,14 +95,14 @@ def _ref_list(raw: str, *, name: str, max_items: int, ip: str) -> list[int]:
     parts = [part.strip() for part in raw.split(",") if part.strip()]
     if len(parts) > max_items:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"{name}: не больше {max_items}")
-    values = [public_ids.decode(part) for part in parts]
-    if any(value is None for value in values):
+    refs = public_ids.resolve_many(session, parts)
+    if any(ref is None for ref in refs):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"{name}: неверный id")
-    unique = list(dict.fromkeys(values))
-    numeric = list(dict.fromkeys(v for part, v in zip(parts, values) if numeric_links.is_numeric(part)))
-    by_public = {v for part, v in zip(parts, values) if not numeric_links.is_numeric(part)}
-    allowed = numeric_links.allow_ids([v for v in numeric if v not in by_public], ip)  # type: ignore[misc]
-    return [v for v in unique if v in by_public or v in allowed]  # type: ignore[misc]
+    unique = list(dict.fromkeys(ref.id for ref in refs if ref is not None))
+    by_public = {ref.id for ref in refs if ref is not None and not ref.numeric}
+    numeric = list(dict.fromkeys(ref.id for ref in refs if ref is not None and ref.numeric and ref.id not in by_public))
+    allowed = numeric_links.allow_ids(numeric, ip)
+    return [v for v in unique if v in by_public or v in allowed]
 
 
 def _str_list(raw: str | None, *, max_items: int = 20) -> list[str]:
@@ -191,12 +197,13 @@ def get_feed(
     session: Session = Depends(get_session),
 ) -> dict:
     limit = min(limit, get_settings().public_feed_max_limit)
-    near_id = public_ids.decode(near) if near else None
-    # Число в `near` — тот же перебор базы; сайт шлёт только публичный id (задача 97).
-    if near and numeric_links.is_numeric(near) and numeric_links.strict():
-        near_id = None
-    if near and near_id is None:
+    near_ref = public_ids.resolve(session, near) if near else None
+    if near and near_ref is None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "near: неверный id")
+    # Число в `near` — тот же перебор базы (задача 97): в строгом режиме образца нет —
+    # обычная лента «Свежие», как у несуществующего объявления. Не 422: сайт пропускает
+    # строку из цифр (бывает публичным id), старая ссылка с номером не должна ломать ленту.
+    near_id = near_ref.id if near_ref and not (near_ref.numeric and numeric_links.strict()) else None
     try:
         return cached_call(
             "public.feed",
@@ -268,7 +275,7 @@ def get_listings(
     Запрошенные id отмечаем для проверки «не снято ли» (services/liveness.py)."""
     from app.services.liveness import watch
 
-    id_list = _ref_list(ids, name="ids", max_items=50, ip=client_ip(request.scope))
+    id_list = _ref_list(session, ids, name="ids", max_items=50, ip=client_ip(request.scope))
     watch(session, id_list)
     return cached_call(
         "public.listings",
