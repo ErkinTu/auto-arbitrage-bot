@@ -20,6 +20,9 @@ localStorage (до 01.12.2026 — числа). Поэтому, пока публ
 * `near=` ленты числом — не принимается (сайт шлёт только публичный id);
 * каждое обращение — в журнал (logger `app.services.numeric_links`).
 
+Что считать числом, решает `public_ids.resolve`: строка из цифр, которая к тому
+же каноничный публичный id существующего объявления, — публичный id, не число.
+
 Лимитер — общий токен-бакет памяти процесса (`core/ratelimit.py`): «30 в сутки»
 = бакет на 30 с пополнением 30/1440 в минуту. Сброс при рестарте api и при
 переполнении ключей — осознанно (общий Redis-лимитер — задача 92).
@@ -43,10 +46,6 @@ from app.models import SentNotification
 logger = logging.getLogger(__name__)
 
 
-def is_numeric(ref: str | int) -> bool:
-    return str(ref).strip().isdigit()
-
-
 def strict() -> bool:
     """Ограничения действуют: публичный id включён и строгий режим не снят."""
     settings = get_settings()
@@ -64,9 +63,14 @@ def sent_by_bot(session: Session, listing_id: int) -> bool:
     )
 
 
-def allow_link(session: Session, listing_id: int, ip: str, *, path: str) -> bool:
-    """Можно ли открыть объявление по числу (адрес, карточка, её части)."""
-    if not strict():
+def allow_link(session: Session, listing_id: int, ip: str, *, path: str, force: bool = False) -> bool:
+    """Можно ли открыть объявление по числу (адрес, карточка, её части).
+
+    `force` — правило действует и при NUMERIC_LINKS_STRICT=false: так спрашивает сайт
+    (`X-Numeric-Strict: 1` из middleware `/car/<число>`), чтобы адреса сайта не
+    перебирались, пока мобильное приложение ещё ходит по числам. Подделка заголовка
+    только ужесточает правило для самого клиента."""
+    if not (strict() or (force and get_settings().public_id_alphabet)):
         return True
     per_day = get_settings().numeric_link_daily_limit
     if per_day > 0 and not limiter.hit(_daily("numeric.link", per_day), ip).allowed:
