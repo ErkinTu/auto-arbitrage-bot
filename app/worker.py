@@ -661,6 +661,10 @@ def main() -> None:
     last_maintenance_date: date | None = None
     last_fuel_label_date: date | None = None
     last_reminder_date: date | None = None
+    from app.services import parser_alert
+
+    alert_state = parser_alert.AlertState()
+    last_alert_check: float = 0.0
     while True:
         try:
             scans = run_weekend_full_scans()
@@ -719,6 +723,14 @@ def main() -> None:
             expire_stale_payments()
         except Exception:
             logger.exception("expiring stale payments failed")
+        # Парсер молчит? Раз в 5 минут: порог — час, чаще смотреть незачем.
+        if time.monotonic() - last_alert_check >= 300:
+            last_alert_check = time.monotonic()
+            try:
+                with SessionLocal() as session:
+                    parser_alert.check(session, alert_state)
+            except Exception:
+                logger.exception("parser alert check failed")
         time.sleep(60)
 
 
