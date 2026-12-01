@@ -14,7 +14,7 @@ from app.db.base import Base
 from app.models import Listing, Source
 from app.parsers.base import FetchPage
 from app.services.normalizer import normalize_lalafo_listing, normalize_mashina_listing
-from app.services.public_feed import FeedFilter, feed_page
+from app.services.public_feed import CursorError, FeedFilter, feed_page
 from app.services.source_dates import (
     backfill_source_updated_at,
     refresh_mashina_ups,
@@ -146,6 +146,45 @@ def test_fresh_cursor_pages_by_update_date(db) -> None:  # noqa: F811
             if not cursor:
                 break
     assert seen == [item.id for item in expected]
+
+
+def test_new_24h_sorts_fresh_by_first_seen_with_own_cursor(db) -> None:  # noqa: F811
+    Factory, ids = db
+    now = _now()
+    with Factory() as s:
+        rows = []
+        for n in range(5):
+            # Получены в последние часы, а даты источника — в обратном порядке
+            # (самое давнее на источнике получено последним, как после full-scan).
+            rows.append(
+                _listing(
+                    s,
+                    ids,
+                    first_seen_at=now - timedelta(hours=n + 1),
+                    source_updated_at=now - timedelta(days=40 - n),
+                )
+            )
+        # Старше суток — фильтр не пускает, сколько бы его ни поднимали.
+        _listing(s, ids, first_seen_at=now - timedelta(days=3), source_updated_at=now)
+
+        flt = FeedFilter(new_24h=True)
+        seen: list[int] = []
+        cursor = None
+        while True:
+            page = feed_page(s, flt, limit=2, cursor=cursor)
+            seen += [i["id"] for i in page["items"]]
+            cursor = page["next_cursor"]
+            if not cursor:
+                break
+        assert seen == [row.id for row in rows]
+
+        # Курсоры двух режимов не взаимозаменяемы: ключи разные.
+        fresh_cursor = feed_page(s, FeedFilter(), limit=1)["next_cursor"]
+        seen_cursor = feed_page(s, flt, limit=1)["next_cursor"]
+        with pytest.raises(CursorError):
+            feed_page(s, flt, limit=1, cursor=fresh_cursor)
+        with pytest.raises(CursorError):
+            feed_page(s, FeedFilter(), limit=1, cursor=seen_cursor)
 
 
 # --- досверки вне обхода -------------------------------------------------------
