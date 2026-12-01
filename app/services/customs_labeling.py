@@ -25,15 +25,14 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 
-from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.models import Listing
+from app.services.list_labeling import PAGE_SIZE, label_by_lists
 
 logger = logging.getLogger(__name__)
 
-PAGE_SIZE = 100  # максимум API mashina
-MAX_PAGES_PER_VALUE = 1000  # предохранитель: API перестал фильтровать — не крутимся вечно
+# Предохранители (потолок страниц, «API проигнорировал фильтр») — в list_labeling.
 SLUG = "is_customs_cleared"
 
 # Значение фильтра API mashina → что пишем в listings.customs_status (как у lalafo).
@@ -49,41 +48,25 @@ class CustomsLabelReport:
     seen: int = 0
     updated: int = 0
     failed: list[str] = field(default_factory=list)
+    rejected: bool = False  # предохранитель: API отдал ленту без фильтра — ничего не писали
 
 
 def label_mashina_customs(session: Session, parser, source_id: int, *, max_pages: int | None) -> CustomsLabelReport:
     """Проставляет растаможку объявлениям mashina по спискам API.
 
-    Коммит после каждой страницы: транзакция не переживает HTTP-запрос (иначе
-    держит строки `listings`, и DDL при выкатке встаёт за ней — 21.10.2026).
-    Ошибка запроса прерывает только своё значение.
+    Общий проход и предохранители — `services/list_labeling.py`: сначала первые
+    страницы всех значений и сверка их `total` с парком, затем запись (коммит
+    после каждой страницы). Ошибка запроса прерывает только своё значение.
     """
     report = CustomsLabelReport()
-    limit = MAX_PAGES_PER_VALUE if max_pages is None else max_pages
-    for api_value, stored in MASHINA_CUSTOMS_VALUES.items():
-        for page in range(1, limit + 1):
-            try:
-                result = parser.fetch_attribute_page(SLUG, api_value, page=page, size=PAGE_SIZE)
-            except Exception:
-                logger.exception("mashina customs labeling: %s page %s failed", stored, page)
-                report.failed.append(stored)
-                break
-            report.requests += 1
-            ids = [str(item["id"]) for item in result.items if item.get("id") is not None]
-            report.seen += len(ids)
-            if ids:
-                changed = session.execute(
-                    update(Listing)
-                    .where(
-                        Listing.source_id == source_id,
-                        Listing.external_id.in_(ids),
-                        Listing.customs_status.is_distinct_from(stored),
-                    )
-                    .values(customs_status=stored)
-                    .execution_options(synchronize_session=False)
-                )
-                report.updated += changed.rowcount or 0
-                session.commit()
-            if len(result.items) < PAGE_SIZE:
-                break
+    label_by_lists(
+        session,
+        source_id,
+        attribute="is_customs_cleared",
+        column=Listing.customs_status,
+        values=[(api_value, stored, stored) for api_value, stored in MASHINA_CUSTOMS_VALUES.items()],
+        fetch=lambda value, page: parser.fetch_attribute_page(SLUG, value, page=page, size=PAGE_SIZE),
+        max_pages=max_pages,
+        report=report,
+    )
     return report

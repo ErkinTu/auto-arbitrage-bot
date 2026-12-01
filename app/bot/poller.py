@@ -118,8 +118,8 @@ def _label_fresh_mashina_drive(session, parser, source_id: int, pages: int) -> N
     try:
         report = label_mashina_drive(session, parser, source_id, max_pages=pages)
         logger.info(
-            "mashina drive labeling (fresh): requests=%s seen=%s updated=%s failed=%s",
-            report.requests, report.seen, report.updated, report.failed,
+            "mashina drive labeling (fresh): requests=%s seen=%s updated=%s failed=%s rejected=%s",
+            report.requests, report.seen, report.updated, report.failed, report.rejected,
         )
     except Exception:
         session.rollback()
@@ -131,8 +131,8 @@ def _label_fresh_mashina_customs(session, parser, source_id: int, pages: int) ->
     try:
         report = label_mashina_customs(session, parser, source_id, max_pages=pages)
         logger.info(
-            "mashina customs labeling (fresh): requests=%s seen=%s updated=%s failed=%s",
-            report.requests, report.seen, report.updated, report.failed,
+            "mashina customs labeling (fresh): requests=%s seen=%s updated=%s failed=%s rejected=%s",
+            report.requests, report.seen, report.updated, report.failed, report.rejected,
         )
     except Exception:
         session.rollback()
@@ -146,11 +146,12 @@ def _label_fresh_mashina_fuel(session, parser, source_id: int, pages: int) -> No
     try:
         report = label_mashina_fuel(session, parser, source_id, max_pages=pages)
         logger.info(
-            "mashina fuel labeling (fresh): requests=%s seen=%s updated=%s failed=%s",
+            "mashina fuel labeling (fresh): requests=%s seen=%s updated=%s failed=%s rejected=%s",
             report.requests,
             report.seen,
             report.updated,
             report.failed,
+            report.rejected,
         )
     except Exception:
         session.rollback()

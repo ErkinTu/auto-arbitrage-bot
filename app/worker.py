@@ -219,9 +219,9 @@ def run_mashina_drive_labeling():
         finally:
             parser.close()
     logger.log(
-        logging.WARNING if report.failed else logging.INFO,
-        "mashina drive labeling (full): requests=%s seen=%s updated=%s failed=%s",
-        report.requests, report.seen, report.updated, report.failed,
+        logging.WARNING if report.failed or report.rejected else logging.INFO,
+        "mashina drive labeling (full): requests=%s seen=%s updated=%s failed=%s rejected=%s",
+        report.requests, report.seen, report.updated, report.failed, report.rejected,
     )
     return report
 
@@ -240,9 +240,9 @@ def run_mashina_customs_labeling():
         finally:
             parser.close()
     logger.log(
-        logging.WARNING if report.failed else logging.INFO,
-        "mashina customs labeling (full): requests=%s seen=%s updated=%s failed=%s",
-        report.requests, report.seen, report.updated, report.failed,
+        logging.WARNING if report.failed or report.rejected else logging.INFO,
+        "mashina customs labeling (full): requests=%s seen=%s updated=%s failed=%s rejected=%s",
+        report.requests, report.seen, report.updated, report.failed, report.rejected,
     )
     return report
 
@@ -261,14 +261,15 @@ def run_mashina_fuel_labeling():
             report = label_mashina_fuel(session, parser, source.id, max_pages=None)
         finally:
             parser.close()
-    level = logging.WARNING if report.failed else logging.INFO
+    level = logging.WARNING if report.failed or report.rejected else logging.INFO
     logger.log(
         level,
-        "mashina fuel labeling (full): requests=%s seen=%s updated=%s failed=%s",
+        "mashina fuel labeling (full): requests=%s seen=%s updated=%s failed=%s rejected=%s",
         report.requests,
         report.seen,
         report.updated,
         report.failed,
+        report.rejected,
     )
     return report
 
