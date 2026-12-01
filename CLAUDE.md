@@ -584,6 +584,7 @@ AWS Lightsail, проект в `/home/ubuntu/car-analytics`, docker без sudo.
 | `docs/planning/TODO.md` | Актуальный план (22.10.2026: карточки с фото, текст, меню, дайджест) и открытые хвосты бота |
 | `docs/planning/TODO_ARCHIVE.md` | Выполненное и отменённое из TODO (в т.ч. онбординг-конверсия 21.10, Finik, триал) |
 | `docs/planning/TODO_LALAFO.md` | Согласованные задачи следующей итерации lalafo |
+| `docs/planning/TODO_VIN.md` | **Пробив авто из-за границы** (США/Корея/Китай/Европа): поставщики, GlobalVIN, задачи 105–114 (27.11.2026) |
 | `docs/planning/PROJECT_ANALYSIS_SUMMARY.md` | Анализ новых требований (прототип, UX, монетизация, ТЗ-PDF рядом) и оценка работ |
 
 Долгоживущие факты вне репозитория — в авто-памяти (`MEMORY.md`).
