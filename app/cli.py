@@ -613,6 +613,13 @@ def command_price_history_cleanup(args: argparse.Namespace) -> None:
             print("сухой прогон: ничего не удалено (добавьте --apply)")
 
 
+def _rejected_note(report) -> str:
+    """Предохранитель разметки (`services/list_labeling.py`) отверг проход."""
+    if not getattr(report, "rejected", False):
+        return ""
+    return "\nОТКАЗ: API, похоже, игнорирует фильтр (total ≈ весь парк) — ничего не записано, см. лог"
+
+
 def command_drive_backfill(args: argparse.Namespace) -> None:
     """Привод старым объявлениям mashina (10.11.2026) — один раз после выката:
     полная разметка через API (~550 запросов; то же делает worker еженощно).
@@ -623,6 +630,7 @@ def command_drive_backfill(args: argparse.Namespace) -> None:
     print(
         f"mashina: запросов {report.requests}, увидено {report.seen}, "
         f"размечено {report.updated}, сбои: {report.failed or 'нет'}"
+        + _rejected_note(report)
     )
 
 
@@ -636,6 +644,7 @@ def command_customs_backfill(args: argparse.Namespace) -> None:
     print(
         f"mashina: запросов {report.requests}, увидено {report.seen}, "
         f"размечено {report.updated}, сбои: {report.failed or 'нет'}"
+        + _rejected_note(report)
     )
 
 
@@ -659,6 +668,7 @@ def command_fuel_backfill(args: argparse.Namespace) -> None:
         print(
             f"mashina: запросов {report.requests}, увидено {report.seen}, "
             f"размечено {report.updated}, сбои по типам: {report.failed or 'нет'}"
+            + _rejected_note(report)
         )
 
 

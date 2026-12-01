@@ -116,3 +116,60 @@ def test_first_cycle_of_the_day_is_a_single_wave(monkeypatch) -> None:
     with pytest.raises(_Stop):
         asyncio.run(poller.polling_loop(object()))
     assert modes == [False, True, False]
+
+
+# --- привод и растаможка mashina — после волн (ревью задачи 86) ----------------
+
+
+def _cycle_events(monkeypatch, mashina_state: str) -> list[str]:
+    """Один цикл; `mashina_state`: ok | failed | running — что с обходом mashina."""
+    events: list[str] = []
+    monkeypatch.setattr(poller, "time", _FakeClock())
+    monkeypatch.setattr(poller, "seconds_until_window", lambda *a, **kw: 0)
+    monkeypatch.setattr(poller, "local_now", lambda *a, **kw: None)
+    monkeypatch.setattr(poller, "refresh_showcase", lambda: events.append("showcase"))
+    monkeypatch.setattr(poller, "label_fresh_mashina_extras", lambda: events.append("label"))
+
+    def fake_collect(cycle_counts=None):
+        events.append("wave")
+        return []
+
+    monkeypatch.setattr(poller, "collect_matches", fake_collect)
+
+    async def fake_sources(inflight, *, deadline_seconds, on_progress=None) -> bool:
+        events.append("sources")
+        future = asyncio.get_running_loop().create_future()
+        if mashina_state == "ok":
+            future.set_result(None)
+        elif mashina_state == "failed":
+            future.set_exception(RuntimeError("mashina is down"))
+        inflight[poller.MASHINA] = future
+        return True  # финальная волна
+
+    monkeypatch.setattr(poller, "_run_sources", fake_sources)
+
+    async def fake_sleep(seconds: float) -> None:
+        raise _Stop
+
+    monkeypatch.setattr(poller.asyncio, "sleep", fake_sleep)
+    with pytest.raises(_Stop):
+        asyncio.run(poller.polling_loop(object()))
+    return events
+
+
+def test_drive_and_customs_labeling_runs_after_the_wave(monkeypatch) -> None:
+    assert _cycle_events(monkeypatch, "ok") == ["sources", "wave", "showcase", "label"]
+
+
+@pytest.mark.parametrize("state", ["failed", "running"])
+def test_drive_and_customs_labeling_skipped_when_mashina_not_synced(monkeypatch, state: str) -> None:
+    assert "label" not in _cycle_events(monkeypatch, state)
+
+
+def test_sync_source_does_not_label_drive_or_customs() -> None:
+    """В обходе (до волны) — только топливо: оно нужно фильтрам бота."""
+    import inspect
+
+    source = inspect.getsource(poller.sync_source)
+    assert "_label_fresh_mashina_fuel" in source
+    assert "drive" not in source and "customs" not in source

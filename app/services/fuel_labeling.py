@@ -34,14 +34,12 @@ from sqlalchemy.orm import Session
 
 from app.models import Listing
 from app.services.fuel import MASHINA_FUEL_VALUES, fuel_group_from_lalafo
+from app.services.list_labeling import PAGE_SIZE as LIST_PAGE_SIZE, label_by_lists
 
 logger = logging.getLogger(__name__)
 
-PAGE_SIZE = 100  # максимум API mashina (200 → 422)
-# Предохранитель полного режима: на 01.11.2026 у самого частого типа (бензин)
-# ~344 страницы. Если API начнёт игнорировать фильтр и отдавать всю ленту —
-# не крутимся бесконечно.
-MAX_PAGES_PER_FUEL = 1000
+# Предохранители (потолок страниц, «API проигнорировал фильтр») — в list_labeling.
+PAGE_SIZE = LIST_PAGE_SIZE  # максимум API mashina (200 → 422)
 
 
 @dataclass(slots=True)
@@ -50,6 +48,7 @@ class FuelLabelReport:
     seen: int = 0  # id в ответах
     updated: int = 0  # строк, у которых группа поменялась
     failed: list[str] | None = None  # типы, прерванные ошибкой
+    rejected: bool = False  # предохранитель: API отдал ленту без фильтра — ничего не писали
 
 
 def label_mashina_fuel(
@@ -61,38 +60,21 @@ def label_mashina_fuel(
 ) -> FuelLabelReport:
     """Проставляет `fuel_group` объявлениям mashina по спискам API.
 
-    `parser` — `MashinaParser` (нужен `fetch_fuel_page`). Коммит после каждой
-    страницы: транзакция не переживает HTTP-запрос (иначе держит строки
-    `listings`, и DDL при выкатке встаёт за ней — 21.10.2026).
+    `parser` — `MashinaParser` (нужен `fetch_fuel_page`). Сначала первые
+    страницы всех типов и сверка их `total` с парком (`list_labeling`), затем
+    запись; коммит после каждой страницы.
     """
     report = FuelLabelReport(failed=[])
-    limit = MAX_PAGES_PER_FUEL if max_pages is None else max_pages
-    for fuel_value, group in MASHINA_FUEL_VALUES.items():
-        for page in range(1, limit + 1):
-            try:
-                result = parser.fetch_fuel_page(fuel_value, page=page, size=PAGE_SIZE)
-            except Exception:
-                logger.exception("mashina fuel labeling: %s page %s failed", fuel_value, page)
-                report.failed.append(fuel_value)
-                break
-            report.requests += 1
-            ids = [str(item["id"]) for item in result.items if item.get("id") is not None]
-            report.seen += len(ids)
-            if ids:
-                changed = session.execute(
-                    update(Listing)
-                    .where(
-                        Listing.source_id == source_id,
-                        Listing.external_id.in_(ids),
-                        Listing.fuel_group.is_distinct_from(group),
-                    )
-                    .values(fuel_group=group)
-                    .execution_options(synchronize_session=False)
-                )
-                report.updated += changed.rowcount or 0
-                session.commit()
-            if len(result.items) < PAGE_SIZE:
-                break
+    label_by_lists(
+        session,
+        source_id,
+        attribute="fuel",
+        column=Listing.fuel_group,
+        values=[(fuel_value, group, fuel_value) for fuel_value, group in MASHINA_FUEL_VALUES.items()],
+        fetch=lambda value, page: parser.fetch_fuel_page(value, page=page, size=PAGE_SIZE),
+        max_pages=max_pages,
+        report=report,
+    )
     return report
 
 

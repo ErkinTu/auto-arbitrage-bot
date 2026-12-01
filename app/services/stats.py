@@ -4,6 +4,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from statistics import median
+from types import SimpleNamespace
 
 from sqlalchemy import delete, insert, select, update
 from sqlalchemy.orm import Session
@@ -21,6 +22,55 @@ MAX_PLAUSIBLE_MILEAGE_KM = 1_000_000
 
 # Пачка для массовых UPDATE/INSERT пересчёта статистики.
 WRITE_CHUNK = 2000
+
+
+def merge_customs_split(rows, key) -> list[SimpleNamespace]:
+    """Сливает строки `daily_market_stats`, различающиеся только `customs_status`.
+
+    Растаможка в ключе агрегатов — артефакт источника, а не сегмент рынка
+    (`matching.market_estimate`): до задачи 86 весь парк mashina лежал в
+    `unknown`, теперь он делится на три строки. Метрики, считающие ПО СТРОКАМ
+    (разброс в «достоверности» ленты, медиана медиан в графике тренда), от
+    такого деления сдвигаются: подгруппа уже и дешевле целого. Поэтому перед
+    ними строки одной группы `key(row)` (без растаможки) сливаются:
+    - `sample_count` — сумма, `min`/`max` — min/max, `avg` — средняя,
+      взвешенная по образцам: точно те же, что у неразделённой группы;
+    - `median` — средняя медиан, взвешенная по образцам: точную медиану из
+      медиан не собрать, и так же приближают её `market_estimate` и
+      `market_overview` (у группы с одной строкой — точная).
+    Порядок групп — по первому появлению.
+    """
+    groups: dict = {}
+    for row in rows:
+        groups.setdefault(key(row), []).append(row)
+    merged: list[SimpleNamespace] = []
+    for parts in groups.values():
+        samples = sum(row.sample_count for row in parts)
+
+        def weighted(field: str) -> float | None:
+            # Поля может не быть в выборке (лента берёт только avg/min/max) — пропускаем.
+            known = [
+                (getattr(row, field, None), row.sample_count or 1)
+                for row in parts
+                if getattr(row, field, None) is not None
+            ]
+            if not known:
+                return None
+            return sum(float(value) * weight for value, weight in known) / sum(weight for _value, weight in known)
+
+        mins = [float(row.min_price_usd) for row in parts if getattr(row, "min_price_usd", None) is not None]
+        maxes = [float(row.max_price_usd) for row in parts if getattr(row, "max_price_usd", None) is not None]
+        merged.append(
+            SimpleNamespace(
+                stat_date=parts[0].stat_date,
+                avg_price_usd=weighted("avg_price_usd"),
+                median_price_usd=weighted("median_price_usd"),
+                min_price_usd=min(mins) if mins else None,
+                max_price_usd=max(maxes) if maxes else None,
+                sample_count=samples,
+            )
+        )
+    return merged
 
 
 def plausible_mileage(mileage_km: int | None, year: int | None, now: datetime | None = None) -> int | None:

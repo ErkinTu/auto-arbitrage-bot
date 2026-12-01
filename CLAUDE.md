@@ -419,7 +419,9 @@ httpx, pydantic-settings. Зависимости через **uv**. Линт/т�
   **Привод и растаможка mashina** (задача 86, `feature/mashina-customs`, на проде нет) —
   тем же способом: `services/drive_labeling.py` (`drive_type`: полный/передний/задний) и
   `services/customs_labeling.py` (булев `is_customs_cleared` → `cleared`/`not_cleared`,
-  ~67 % парка, остальные `unknown`); синк не затирает их пустым/`unknown`. После выката —
+  ~67 % парка, остальные `unknown`); синк не затирает их пустым/`unknown`. Свежая разметка
+  в боте — ПОСЛЕ волн рассылки (боту не нужны), ночью — независимые шаги вслед за топливом;
+  общий проход и предохранитель «API проигнорировал фильтр» — `services/list_labeling.py`. После выката —
   `cli.py drive-backfill`, `cli.py customs-backfill`, `rebuild-stats`.
 
 - **Три даты объявления** (задача 99, 01.12.2026, `feature/source-updated-at`, на проде нет;

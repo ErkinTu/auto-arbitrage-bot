@@ -109,21 +109,56 @@ def sync_source(source_name: str) -> None:
                 _label_fresh_mashina_fuel(session, parser, source.id, settings.mashina_fuel_fresh_pages)
             if source_name == MASHINA and settings.mashina_ups_fresh_pages > 0:
                 _refresh_mashina_ups(session, parser, source.id, _ups_pages(settings))
-            if source_name == MASHINA and settings.mashina_drive_fresh_pages > 0:
-                _label_fresh_mashina_drive(session, parser, source.id, settings.mashina_drive_fresh_pages)
-            if source_name == MASHINA and settings.mashina_customs_fresh_pages > 0:
-                _label_fresh_mashina_customs(session, parser, source.id, settings.mashina_customs_fresh_pages)
         finally:
             parser.close()
 
 
+def label_fresh_mashina_extras() -> None:
+    """Привод и растаможка новых объявлений mashina (3 + 2 запроса) — ПОСЛЕ волн
+    рассылки цикла, а не в обходе, как топливо.
+
+    Бот по ним не фильтрует (они нужны только сайту: фильтры «Привод» и
+    «Растаможка»), поэтому задерживать ими волну mashina незачем: это ~12–20 с
+    в штатном режиме и до минут при ретраях деградирующего API (ревью задачи
+    86, 01.12.2026). Своя сессия и свой клиент: зовётся из `run_background`.
+    """
+    settings = get_settings()
+    drive_pages = settings.mashina_drive_fresh_pages
+    customs_pages = settings.mashina_customs_fresh_pages
+    if drive_pages <= 0 and customs_pages <= 0:
+        return
+    with SessionLocal() as session:
+        try:
+            source = get_or_create_source(session, MASHINA, source_base_url(MASHINA))
+            session.commit()
+            parser = build_parser(MASHINA, session)
+        except Exception:
+            session.rollback()
+            logger.exception("mashina fresh drive/customs labeling: source is unavailable, skipping")
+            return
+        try:
+            if drive_pages > 0:
+                _label_fresh_mashina_drive(session, parser, source.id, drive_pages)
+            if customs_pages > 0:
+                _label_fresh_mashina_customs(session, parser, source.id, customs_pages)
+        finally:
+            parser.close()
+
+
+def _mashina_synced_this_cycle(inflight: dict[str, asyncio.Task]) -> bool:
+    """Обход mashina доехал без ошибки: размечать есть что, источник отвечает.
+    Застрявший обход (ещё идёт) — не добиваем источник лишними запросами."""
+    task = inflight.get(MASHINA)
+    return task is not None and task.done() and not task.cancelled() and task.exception() is None
+
+
 def _label_fresh_mashina_drive(session, parser, source_id: int, pages: int) -> None:
-    """Привод новых объявлений mashina (3 запроса) — как топливо, до волны рассылки."""
+    """Привод новых объявлений mashina (3 запроса), после волн цикла."""
     try:
         report = label_mashina_drive(session, parser, source_id, max_pages=pages)
         logger.info(
-            "mashina drive labeling (fresh): requests=%s seen=%s updated=%s failed=%s",
-            report.requests, report.seen, report.updated, report.failed,
+            "mashina drive labeling (fresh): requests=%s seen=%s updated=%s failed=%s rejected=%s",
+            report.requests, report.seen, report.updated, report.failed, report.rejected,
         )
     except Exception:
         session.rollback()
@@ -131,12 +166,12 @@ def _label_fresh_mashina_drive(session, parser, source_id: int, pages: int) -> N
 
 
 def _label_fresh_mashina_customs(session, parser, source_id: int, pages: int) -> None:
-    """Растаможка новых объявлений mashina (2 запроса) — как привод, до волны рассылки."""
+    """Растаможка новых объявлений mashina (2 запроса), после волн цикла."""
     try:
         report = label_mashina_customs(session, parser, source_id, max_pages=pages)
         logger.info(
-            "mashina customs labeling (fresh): requests=%s seen=%s updated=%s failed=%s",
-            report.requests, report.seen, report.updated, report.failed,
+            "mashina customs labeling (fresh): requests=%s seen=%s updated=%s failed=%s rejected=%s",
+            report.requests, report.seen, report.updated, report.failed, report.rejected,
         )
     except Exception:
         session.rollback()
@@ -150,11 +185,12 @@ def _label_fresh_mashina_fuel(session, parser, source_id: int, pages: int) -> No
     try:
         report = label_mashina_fuel(session, parser, source_id, max_pages=pages)
         logger.info(
-            "mashina fuel labeling (fresh): requests=%s seen=%s updated=%s failed=%s",
+            "mashina fuel labeling (fresh): requests=%s seen=%s updated=%s failed=%s rejected=%s",
             report.requests,
             report.seen,
             report.updated,
             report.failed,
+            report.rejected,
         )
     except Exception:
         session.rollback()
@@ -444,6 +480,12 @@ async def polling_loop(bot: BotLike) -> None:
             await run_background(refresh_showcase)
         except Exception:
             logger.exception("showcase warm-up failed")
+        if _mashina_synced_this_cycle(inflight):
+            try:
+                # После волн: бот привод/растаможку не использует (см. функцию).
+                await run_background(label_fresh_mashina_extras)
+            except Exception:
+                logger.exception("mashina fresh drive/customs labeling failed")
 
         # Пауза — ОСТАТОК интервала, а не полный интервал: иначе период равен
         # `interval + длительность цикла`, и «каждые 10 минут» на деле выходили

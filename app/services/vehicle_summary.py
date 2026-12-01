@@ -13,6 +13,7 @@ from app.services.analytics import select_by_mileage
 from app.services.fuel import FUEL_GROUPS, FUEL_LABELS
 from app.services.images import extract_image_url as _extract_image_url
 from app.services.sources import listing_public_url
+from app.services.stats import merge_customs_split
 
 
 def _percentile(values: list[float], p: float) -> float:
@@ -234,7 +235,15 @@ def _trend_points(
         )
         # Медиана — медиана дневных медиан, а НЕ их средневзвешенное: усреднять
         # медианы значит получить величину, которая медианой уже не является.
-        period_median = float(median(sorted(float(item.median_price_usd) for item in bucket)))
+        # Строки, различающиеся только растаможкой, — одна строка (как до разметки
+        # mashina, задача 86): иначе мелкие подгруппы `not_cleared` голосовали бы
+        # наравне с целыми группами и двигали медиану ступенькой.
+        merged = merge_customs_split(
+            bucket, key=lambda item: (item.stat_date, item.generation_id, item.mileage_bucket)
+        )
+        period_median = float(
+            median(sorted(item.median_price_usd for item in merged if item.median_price_usd is not None))
+        )
         # Строки daily_market_stats — суточные СРЕЗЫ одного и того же запаса, их
         # сумма за неделю считала бы одну машину семь раз. Показываем среднее
         # число активных объявлений в сутки — это и есть «сколько их стояло».
