@@ -1149,3 +1149,42 @@ def test_resolve_old_favorites_to_tokens(client, monkeypatch) -> None:
     limiter_reset.reset()
     capped = http.get("/api/v1/public/listings/resolve", params={"refs": f"{a.id},{_sqid(b.id)}"}).json()["tokens"]
     assert list(capped.values()).count(None) == 1
+
+
+# --- несколько марок и моделей в фильтре ленты (задача 101) ------------------------
+
+
+def test_brands_with_their_models(client) -> None:
+    from app.models import CarModel
+
+    http, Factory, ids = client
+    with Factory() as s:
+        rav4 = CarModel(brand_id=ids["toyota"], name="RAV4")
+        nx = CarModel(brand_id=ids["lexus"], name="NX")
+        s.add_all([rav4, nx])
+        s.commit()
+        camry = _listing(s, ids)
+        rav = _listing(s, ids, car_model_id=rav4.id)
+        rx = _listing(s, ids, brand_id=ids["lexus"], car_model_id=ids["rx"])
+        lnx = _listing(s, ids, brand_id=ids["lexus"], car_model_id=nx.id)
+        rav4_id = rav4.id
+
+    def found(**params) -> set[str]:
+        return {i["id"] for i in http.get("/api/v1/public/feed", params={"limit": 48, **params}).json()["items"]}
+
+    def count(**params) -> int:
+        return http.get("/api/v1/public/feed/count", params=params).json()["count"]
+
+    both = {"brand_ids": f"{ids['toyota']},{ids['lexus']}"}
+    assert found(**both) == {tok(camry.id), tok(rav.id), tok(rx.id), tok(lnx.id)}
+    # Toyota → только Camry; Lexus без отмеченных моделей — весь.
+    one = {**both, "model_ids": str(ids["camry"])}
+    assert found(**one) == {tok(camry.id), tok(rx.id), tok(lnx.id)} and count(**one) == 3
+    # Модели у обеих марок.
+    pairs = {**both, "model_ids": f"{ids['camry']},{rav4_id},{ids['rx']}"}
+    assert found(**pairs) == {tok(camry.id), tok(rav.id), tok(rx.id)} and count(**pairs) == 3
+    # Старая ссылка `model_id` — то же, что одна модель; модель без марки — просто модель.
+    assert found(model_id=ids["rx"]) == {tok(rx.id)}
+    assert found(model_ids=f"{ids['camry']},{ids['rx']}") == {tok(camry.id), tok(rx.id)}
+    hist = http.get("/api/v1/public/feed/histograms", params=one).json()
+    assert sum(hist["price"]["counts"]) == 3

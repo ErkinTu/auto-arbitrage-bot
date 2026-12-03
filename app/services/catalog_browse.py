@@ -3,6 +3,7 @@ from __future__ import annotations
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
+from app.services.same_car import one_per_car
 from app.models import Brand, CarModel, Listing
 
 
@@ -13,6 +14,7 @@ def list_brands(session: Session) -> list[dict]:
         .where(
             Listing.is_active.is_(True),
             Listing.analytics_eligible.is_(True),
+            one_per_car(),  # счётчик фильтра — машины, не копии (задача 98)
         )
         .group_by(Brand.id, Brand.name)
         .having(func.count(Listing.id) > 0)
@@ -32,6 +34,7 @@ def list_models(session: Session, brand_id: int) -> list[dict]:
             CarModel.brand_id == brand_id,
             Listing.is_active.is_(True),
             Listing.analytics_eligible.is_(True),
+            one_per_car(),  # счётчик фильтра — машины, не копии (задача 98)
         )
         .group_by(CarModel.id, CarModel.name)
         .having(func.count(Listing.id) > 0)

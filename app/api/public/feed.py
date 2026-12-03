@@ -98,7 +98,8 @@ def _str_list(raw: str | None, *, max_items: int = 20) -> list[str]:
 
 def feed_filter(
     brand_ids: Annotated[str | None, Query(max_length=200, description="через запятую")] = None,
-    model_id: Annotated[int | None, Query(ge=1)] = None,
+    model_ids: Annotated[str | None, Query(max_length=400, description="модели через запятую (задача 101); у марки с отмеченными моделями — только они")] = None,
+    model_id: Annotated[int | None, Query(ge=1, description="одна модель — старые ссылки; то же, что model_ids")] = None,
     cities: Annotated[str | None, Query(max_length=300, description="через запятую")] = None,
     source: Annotated[str | None, Query(pattern="^(mashina|lalafo)$")] = None,
     price_from: Annotated[int | None, Query(ge=0, le=10_000_000)] = None,
@@ -148,7 +149,7 @@ def feed_filter(
         region_cities = cities_for_regions(cities_map, regions)
     return FeedFilter(
         brand_ids=sorted(set(_int_list(brand_ids, name="brand_ids"))),
-        model_id=model_id,
+        model_ids=sorted(set(_int_list(model_ids, name="model_ids", max_items=50)) | ({model_id} if model_id else set())),
         cities=_str_list(cities),
         source=source,
         price_from=price_from,

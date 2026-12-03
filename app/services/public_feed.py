@@ -74,7 +74,9 @@ class CursorError(ValueError):
 @dataclass(slots=True)
 class FeedFilter:
     brand_ids: list[int] = field(default_factory=list)
-    model_id: int | None = None
+    # Несколько моделей (задача 101). Модель привязана к своей марке: у марки с отмеченными
+    # моделями — только они, у марки без отмеченных — все её модели (`_brand_model_condition`).
+    model_ids: list[int] = field(default_factory=list)
     cities: list[str] = field(default_factory=list)
     source: str | None = None  # "mashina" | "lalafo"
     price_from: int | None = None
@@ -190,6 +192,20 @@ def _feed_conditions() -> list:
     ]
 
 
+def _brand_model_condition(brand_ids: list[int], model_ids: list[int]):
+    """Марки и модели как пары «марка → её модели» (задача 101): Toyota (Camry, RAV4) + Lexus
+    (без моделей) = Camry и RAV4 у Toyota и любой Lexus. Модель без своей марки в списке
+    (старая ссылка `?model_id=`) — просто эта модель."""
+    if not model_ids:
+        return Listing.brand_id.in_(brand_ids) if brand_ids else None
+    by_model = Listing.car_model_id.in_(model_ids)
+    if not brand_ids:
+        return by_model
+    brands_with_models = select(CarModel.brand_id).where(CarModel.id.in_(model_ids)).scalar_subquery()
+    whole_brands = and_(Listing.brand_id.in_(brand_ids), Listing.brand_id.not_in(brands_with_models))
+    return or_(by_model, whole_brands)
+
+
 def _base_query(flt: FeedFilter, *, now: datetime) -> Select:
     """Активные объявления с распознанной маркой/моделью/годом и ценой.
 
@@ -198,10 +214,9 @@ def _base_query(flt: FeedFilter, *, now: datetime) -> Select:
     """
     conditions = _feed_conditions()
     conditions.append(or_(Listing.feed_at.is_(None), Listing.feed_at <= now))
-    if flt.brand_ids:
-        conditions.append(Listing.brand_id.in_(flt.brand_ids))
-    if flt.model_id is not None:
-        conditions.append(Listing.car_model_id == flt.model_id)
+    brand_model = _brand_model_condition(flt.brand_ids, flt.model_ids)
+    if brand_model is not None:
+        conditions.append(brand_model)
     if flt.cities:
         conditions.append(_text_in(Listing.city, flt.cities))
     if flt.region_cities is not None:
