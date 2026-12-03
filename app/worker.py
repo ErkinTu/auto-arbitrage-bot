@@ -405,6 +405,7 @@ def send_renewal_reminders_if_due(last_run_date: date | None) -> date | None:
         users = session.scalars(
             select(BotUser).where(
                 BotUser.access_status == "subscriber",
+                BotUser.telegram_id.is_not(None),  # аккаунт по почте: бот ему не пишет
                 BotUser.subscription_expires_at.is_not(None),
                 BotUser.subscription_expires_at > now,
                 BotUser.subscription_expires_at <= threshold,

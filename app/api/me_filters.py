@@ -199,6 +199,12 @@ def _notify_bot(telegram_id: int, summary: str, *, edited: bool) -> None:
 
 def _user(viewer: Viewer) -> BotUser:
     assert viewer.user is not None  # гарантирует гейт по матрице (гостю 401)
+    if viewer.user.telegram_id is None:
+        # Аккаунт по почте (задача 87): уведомления пока приходят только в Telegram-бота.
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {"code": "telegram_required", "message": "Уведомления приходят в Telegram — подключите его в профиле."},
+        )
     return viewer.user
 
 

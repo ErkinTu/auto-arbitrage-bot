@@ -354,7 +354,9 @@ class BotUser(Base, TimestampMixin):
     __tablename__ = "bot_users"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    telegram_id: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False, index=True)
+    # NULL — аккаунт без Telegram (вошёл по почте, задача 87): бот ему не пишет,
+    # `is_active=False` («чата нет») отсекает его от всех рассылок.
+    telegram_id: Mapped[int | None] = mapped_column(BigInteger, unique=True, nullable=True, index=True)
     username: Mapped[str | None] = mapped_column(String(64))
     first_name: Mapped[str | None] = mapped_column(String(120))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
@@ -524,10 +526,64 @@ class SiteLoginRequest(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Привязка Telegram к уже вошедшему аккаунту (вошёл по почте → «Подключить
+    # Telegram»): чей аккаунт начал запрос. NULL — обычный вход.
+    link_user_id: Mapped[int | None] = mapped_column(ForeignKey("bot_users.id", ondelete="CASCADE"))
+    # web — сессия в cookie; app — токен в ответе опроса (Bearer).
+    client: Mapped[str] = mapped_column(String(8), default="web", server_default="web", nullable=False)
+
+
+class UserIdentity(Base):
+    """Способ входа в аккаунт, кроме Telegram (задача 87): почта, позже телефон и Apple.
+
+    Аккаунт — строка `bot_users`; Telegram — её `telegram_id` (исторически и потому,
+    что бот ищет по нему на каждом апдейте). Остальные способы — здесь. Один адрес —
+    один аккаунт (`kind`, `value` уникальны); значение нормализовано (почта — в
+    нижнем регистре). Строка появляется только после подтверждения кодом.
+    """
+
+    __tablename__ = "user_identities"
+    __table_args__ = (UniqueConstraint("kind", "value", name="uq_user_identity_kind_value"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("bot_users.id", ondelete="CASCADE"), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)  # email | phone | apple
+    value: Mapped[str] = mapped_column(String(254), nullable=False)
+    verified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class AuthCode(Base):
+    """Код входа из письма (6 цифр) и ссылка из того же письма (задача 87, `services/email_login.py`).
+
+    В базе — только хэши. Код живёт `EMAIL_CODE_TTL_MINUTES`, даёт
+    `EMAIL_CODE_MAX_ATTEMPTS` попыток; новое письмо гасит прежний код того же
+    адреса. Строки — заодно журнал для лимитов на адрес и IP (IP — только sha256).
+    """
+
+    __tablename__ = "auth_codes"
+    __table_args__ = (
+        Index("ix_auth_code_email_created", "email", "created_at"),
+        Index("ix_auth_code_ip_created", "ip_hash", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(254), nullable=False)
+    # login — вход/регистрация; link — привязать почту к вошедшему аккаунту.
+    purpose: Mapped[str] = mapped_column(String(8), nullable=False)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("bot_users.id", ondelete="CASCADE"))
+    code_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    link_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    ip_hash: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class SiteSession(Base):
-    """Сессия сайта в httpOnly-куке `sk_session` (sha256 в базе, отзыв удалением).
+    """Сессия аккаунта (sha256 в базе, отзыв удалением): сайт — токен в httpOnly-куке
+    `sk_session`, приложение — refresh в `token_hash` + короткий access (`services/site_auth.py`).
 
     Роль в сессии НЕ хранится: гость/пользователь/подписчик/админ считается
     на каждом запросе по `bot_users` — истёкшая подписка или снятый флаг
@@ -550,6 +606,17 @@ class SiteSession(Base):
     # «Chrome · Android» — грубая метка из User-Agent для списка устройств в
     # профиле (services/site_auth.py::device_label); IP не храним.
     device: Mapped[str | None] = mapped_column(String(80))
+    # web — токен в httpOnly-cookie; app — тот же токен в `Authorization: Bearer`
+    # (срок дольше и скользящий, лимит устройств — свой).
+    client: Mapped[str] = mapped_column(String(8), default="web", server_default="web", nullable=False)
+    # Чем вошли: link | button | email | email_link — для списка устройств.
+    method: Mapped[str | None] = mapped_column(String(16))
+    # Только app: `token_hash` — refresh-токен, здесь — текущий access (короткий)
+    # и прошлый refresh (повтор погашенного = кража → сессия закрывается).
+    access_hash: Mapped[str | None] = mapped_column(String(64), unique=True, index=True)
+    access_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    prev_token_hash: Mapped[str | None] = mapped_column(String(64), index=True)
+    rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 class UserEvent(Base):
     """Лог событий воронки: старт → триал → оплата.

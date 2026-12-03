@@ -176,6 +176,21 @@ def _upgrade_postgres_schema() -> None:
         # планировщик его не сопоставит), частичный — как ix_listing_feed_fresh.
         "CREATE INDEX IF NOT EXISTS ix_listing_feed_updated ON listings "
         "((COALESCE(source_updated_at, first_seen_at)) DESC, id DESC) WHERE is_active",
+        # Вход по почте (задача 87): аккаунт без Telegram. Только снятие NOT NULL —
+        # правка метаданных без перезаписи таблицы. Таблицы user_identities и
+        # auth_codes новые — их создаёт create_all.
+        "ALTER TABLE bot_users ALTER COLUMN telegram_id DROP NOT NULL",
+        # Единые сессии: web (cookie) / app (Bearer) и способ входа.
+        "ALTER TABLE site_sessions ADD COLUMN IF NOT EXISTS client VARCHAR(8) NOT NULL DEFAULT 'web'",
+        "ALTER TABLE site_sessions ADD COLUMN IF NOT EXISTS method VARCHAR(16)",
+        "ALTER TABLE site_sessions ADD COLUMN IF NOT EXISTS access_hash VARCHAR(64)",
+        "ALTER TABLE site_sessions ADD COLUMN IF NOT EXISTS access_expires_at TIMESTAMPTZ",
+        "ALTER TABLE site_sessions ADD COLUMN IF NOT EXISTS prev_token_hash VARCHAR(64)",
+        "ALTER TABLE site_sessions ADD COLUMN IF NOT EXISTS rotated_at TIMESTAMPTZ",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ix_site_sessions_access_hash ON site_sessions (access_hash)",
+        "CREATE INDEX IF NOT EXISTS ix_site_sessions_prev_token_hash ON site_sessions (prev_token_hash)",
+        "ALTER TABLE site_login_requests ADD COLUMN IF NOT EXISTS link_user_id INTEGER REFERENCES bot_users(id) ON DELETE CASCADE",
+        "ALTER TABLE site_login_requests ADD COLUMN IF NOT EXISTS client VARCHAR(8) NOT NULL DEFAULT 'web'",
     )
     for statement in statements:
         _apply(statement)

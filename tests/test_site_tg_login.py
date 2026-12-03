@@ -67,7 +67,7 @@ def test_full_flow_logs_in_this_browser_once(env) -> None:
     client, Factory = env
     _user(Factory, 100)
     body, nonce = _start(client)
-    assert _poll(client, body["poll_token"]).json() == {"status": "pending", "me": None}
+    assert _poll(client, body["poll_token"]).json() == {"status": "pending", "me": None, "tokens": None}
 
     with Factory() as s:
         prompt = site_tg_login.claim(s, nonce, 100)
@@ -86,7 +86,7 @@ def test_full_flow_logs_in_this_browser_once(env) -> None:
     assert again.json()["status"] == "expired" and "set-cookie" not in again.headers
     with Factory() as s:
         events = s.scalars(select(UserEvent.payload).where(UserEvent.event == "site_login")).all()
-    assert events == [{"method": "button"}]
+    assert events == [{"method": "button", "client": "web"}]
 
 
 def test_role_and_subscription_come_from_bot(env) -> None:

@@ -1,9 +1,9 @@
-"""Вход на сайт через Telegram-бота и роли посетителя.
+"""Аккаунт сайта и приложения: роли, сессии, токены.
 
 Роли (решение владельца 09.11.2026), по возрастанию:
 
   guest       — не вошёл: лента, карточки с оценкой рынка, страница авто;
-  user        — вошёл через бота, доступа нет: то же (+ личное — позже);
+  user        — вошёл, доступа нет: то же + личное (избранное, способы входа);
   subscriber  — активный доступ, ровно как у пушей бота: член группы, оплата
                 или триал. Открывает графики и экраны аналитики;
   admin       — `bot_users.is_superuser`: всё + база пользователей, платежи.
@@ -11,8 +11,26 @@
 Роль НЕ хранится в сессии — считается на каждом запросе по `bot_users`:
 кончилась подписка или сняли флаг админа — действует сразу.
 
-Ссылка входа и сессия устроены как у админки (`admin_auth.py`): в базе только
-sha256, ссылка одноразовая (условный UPDATE), любая неясность — отказ.
+Аккаунт один на все способы входа (задача 87): строка `bot_users`, Telegram — её
+`telegram_id`, почта — `user_identities`. Сессия одна на все способы входа (ссылка
+из бота, кнопка Telegram, код из письма) — `open_site_session`. В базе только
+sha256 токенов; не JWT — сессию надо отзывать мгновенно.
+
+Два клиента — две формы ОДНОЙ сессии (строка `site_sessions`):
+
+  web — один непрозрачный токен в httpOnly-cookie `sk_session`. JavaScript его не
+        видит (XSS не украдёт), сервер проверяет его на каждом запросе — пара
+        access/refresh браузеру ничего не добавляет. Срок скользящий:
+        `SITE_SESSION_TTL_DAYS` с последнего визита.
+  app — пара токенов (стандарт OAuth для мобильных): короткий access
+        (`SITE_APP_ACCESS_TTL_MINUTES`) в `Authorization: Bearer` и refresh
+        (`SITE_APP_REFRESH_TTL_DAYS`), который приложение держит в
+        Keychain/Keystore. Refresh одноразовый: каждое обновление выдаёт новый
+        (ротация); предъявили уже погашенный — признак кражи, сессия закрывается.
+
+Админ: сессия обычная, но права админа — только `SITE_ADMIN_FRESH_HOURS` с момента
+входа (повторное подтверждение для привилегированных действий). Дальше он видит
+сайт как подписчик/пользователь, `/auth/me` отдаёт `reauth_required`.
 """
 
 from __future__ import annotations
@@ -24,7 +42,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -35,9 +53,13 @@ logger = logging.getLogger(__name__)
 
 SESSION_COOKIE = "sk_session"
 LAST_SEEN_REFRESH = timedelta(minutes=5)
+# Погашенный refresh, предъявленный в эти секунды после ротации, — гонка двух
+# запросов приложения, а не кража: отказ без закрытия сессии.
+REFRESH_REUSE_GRACE = timedelta(seconds=30)
 
 Role = Literal["guest", "user", "subscriber", "admin"]
 _RANK: dict[str, int] = {"guest": 0, "user": 1, "subscriber": 2, "admin": 3}
+CLIENTS: tuple[str, ...] = ("web", "app")
 
 
 def role_at_least(role: str, minimum: str) -> bool:
@@ -46,6 +68,15 @@ def role_at_least(role: str, minimum: str) -> bool:
 
 class LoginError(Exception):
     """Обмен не состоялся; причина — только в лог."""
+
+
+class TokenError(Exception):
+    """Bearer/refresh не принят. `code` уходит клиенту — по нему приложение решает,
+    обновить токен (`token_expired`) или вести на экран входа (остальное)."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
 
 
 def _hash(token: str) -> str:
@@ -95,12 +126,21 @@ def access_of(user: BotUser, now: datetime | None = None) -> Access:
     return Access("revoked", False, max(filter(None, [sub, trial]), default=None))
 
 
-def role_of(user: BotUser | None, now: datetime | None = None) -> Role:
+def role_of(user: BotUser | None, now: datetime | None = None, *, admin_fresh: bool = True) -> Role:
+    """Роль по аккаунту. `admin_fresh=False` — вход админа старше
+    `SITE_ADMIN_FRESH_HOURS`: права админа спят, роль — как у обычного аккаунта."""
     if user is None:
         return "guest"
-    if user.is_superuser:
+    if user.is_superuser and admin_fresh:
         return "admin"
     return "subscriber" if access_of(user, now).active else "user"
+
+
+def admin_is_fresh(session_created_at: datetime | None, now: datetime | None = None) -> bool:
+    if session_created_at is None:
+        return False
+    hours = get_settings().site_admin_fresh_hours
+    return (now or _now()) - _aware(session_created_at) < timedelta(hours=hours)
 
 
 # --- ссылка входа ---------------------------------------------------------------
@@ -139,23 +179,56 @@ def issue_login_token(session: Session, telegram_id: int) -> str | None:
 
 @dataclass(slots=True)
 class Viewer:
-    """Кто смотрит сайт. `user` = None у гостя."""
+    """Кто смотрит сайт или приложение. `user` = None у гостя."""
 
     role: Role
     user: BotUser | None
     session_expires_at: datetime | None = None
     session_id: int | None = None
+    client: str = "web"
+    # Админ с несвежим входом: права админа спят до повторного входа.
+    admin_reauth_required: bool = False
 
 
 GUEST = Viewer(role="guest", user=None)
 
 
-def session_ttl(user: BotUser) -> timedelta:
-    """Админу — 1 ч (доступ к базе с телефона), остальным — 7 дней (решение владельца 11.11.2026)."""
+@dataclass(slots=True)
+class AppTokens:
+    """Пара токенов приложения: `access_token` — в `Authorization: Bearer`,
+    `refresh_token` — только в `POST /auth/refresh`."""
+
+    access_token: str
+    access_expires_at: datetime
+    refresh_token: str
+    refresh_expires_at: datetime
+    token_type: str = "Bearer"
+
+
+@dataclass(slots=True)
+class Opened:
+    """Результат входа. У сайта — `cookie_token` (ставится в cookie), у приложения — `tokens`."""
+
+    viewer: Viewer
+    cookie_token: str | None = None
+    tokens: AppTokens | None = None
+
+
+def session_ttl(client: str = "web") -> timedelta:
+    """Срок сессии без активности: сайт — cookie, приложение — refresh-токен."""
     settings = get_settings()
-    if user.is_superuser:
-        return timedelta(hours=settings.site_admin_session_ttl_hours)
+    if client == "app":
+        return timedelta(days=settings.site_app_refresh_ttl_days)
     return timedelta(days=settings.site_session_ttl_days)
+
+
+def access_ttl() -> timedelta:
+    return timedelta(minutes=get_settings().site_app_access_ttl_minutes)
+
+
+def _max_sessions(client: str) -> int:
+    settings = get_settings()
+    return max(1, settings.site_app_max_sessions if client == "app" else settings.site_max_sessions)
 
 
 _BROWSERS = (("Edg/", "Edge"), ("OPR/", "Opera"), ("YaBrowser", "Яндекс Браузер"), ("Firefox/", "Firefox"),
@@ -171,17 +244,22 @@ def device_label(user_agent: str | None) -> str | None:
     ua = user_agent[:400]
     if "Telegram" in ua:
         browser = "Telegram"
+    elif ua.startswith("SkupkaApp"):
+        browser = "Приложение"
     else:
         browser = next((name for key, name in _BROWSERS if key in ua), "Браузер")
     system = next((name for key, name in _SYSTEMS if key in ua), None)
     return f"{browser} · {system}" if system else browser
 
 
-def _trim_sessions(session: Session, user_id: int, keep_id: int) -> int:
-    """Оставить не больше `site_max_sessions` самых свежих входов; вернуть, сколько закрыто."""
-    limit = max(1, get_settings().site_max_sessions)
+def _trim_sessions(session: Session, user_id: int, keep_id: int, client: str) -> int:
+    """Оставить не больше лимита самых свежих входов ЭТОГО типа клиента (браузеры
+    и приложения считаются раздельно: сайт + приложение не выбивают друг друга)."""
+    limit = _max_sessions(client)
     rows = session.scalars(
-        select(SiteSession).where(SiteSession.user_id == user_id).order_by(SiteSession.created_at.desc(), SiteSession.id.desc())
+        select(SiteSession)
+        .where(SiteSession.user_id == user_id, SiteSession.client == client)
+        .order_by(SiteSession.created_at.desc(), SiteSession.id.desc())
     ).all()
     extra = [row for row in rows if row.id != keep_id][limit - 1 :]
     for row in extra:
@@ -189,7 +267,9 @@ def _trim_sessions(session: Session, user_id: int, keep_id: int) -> int:
     return len(extra)
 
 
-def exchange_login_token(session: Session, token: str, *, user_agent: str | None = None) -> tuple[str, Viewer]:
+def exchange_login_token(
+    session: Session, token: str, *, user_agent: str | None = None, client: str = "web"
+) -> Opened:
     if not token:
         raise LoginError("empty token")
     row = session.scalar(select(SiteLoginToken).where(SiteLoginToken.token_hash == _hash(token)))
@@ -211,40 +291,86 @@ def exchange_login_token(session: Session, token: str, *, user_agent: str | None
     user = session.get(BotUser, row.user_id)
     if user is None:
         raise LoginError("user gone")
-    return open_site_session(session, user, user_agent=user_agent, method="link")
+    return open_site_session(session, user, user_agent=user_agent, method="link", client=client)
+
+
+def _issue_app_pair(row: SiteSession, now: datetime) -> AppTokens:
+    """Новая пара токенов приложения в строке сессии (refresh — ротация)."""
+    access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    row.access_hash = _hash(access)
+    row.access_expires_at = now + access_ttl()
+    row.token_hash = _hash(refresh)
+    row.expires_at = now + session_ttl("app")
+    return AppTokens(
+        access_token=access,
+        access_expires_at=row.access_expires_at,
+        refresh_token=refresh,
+        refresh_expires_at=row.expires_at,
+    )
+
+
+def _viewer(user: BotUser, row: SiteSession, now: datetime) -> Viewer:
+    fresh = admin_is_fresh(row.created_at or now, now)
+    return Viewer(
+        role=role_of(user, now, admin_fresh=fresh),
+        user=user,
+        session_expires_at=_aware(row.expires_at),
+        session_id=row.id,
+        client=row.client or "web",
+        admin_reauth_required=bool(user.is_superuser and not fresh),
+    )
 
 
 def open_site_session(
-    session: Session, user: BotUser, *, user_agent: str | None, method: str
-) -> tuple[str, Viewer]:
-    """Новая сессия сайта (общая для входа по ссылке `/login` и кнопкой, `site_tg_login`).
-
-    Роль в сессии не хранится — `role_of` считает её по статусу и подписке в боте
-    на каждом запросе. Коммитит сам. Возвращает (raw-токен для cookie, кто вошёл).
-    """
+    session: Session, user: BotUser, *, user_agent: str | None, method: str, client: str = "web"
+) -> Opened:
+    """Новая сессия — ОДНА функция для всех способов входа (ссылка `/login`, кнопка
+    Telegram, код из письма) и обоих клиентов. Коммитит сам."""
+    if client not in CLIENTS:
+        client = "web"
     now = _now()
     session.execute(
         delete(SiteSession).where(SiteSession.user_id == user.id, SiteSession.expires_at <= now)
     )
-    raw = secrets.token_urlsafe(32)
-    session_expires_at = now + session_ttl(user)
-    new = SiteSession(user_id=user.id, token_hash=_hash(raw), expires_at=session_expires_at, device=device_label(user_agent))
-    session.add(new)
+    row = SiteSession(
+        user_id=user.id,
+        token_hash="",
+        expires_at=now + session_ttl(client),
+        device=device_label(user_agent),
+        client=client,
+        method=method[:16],
+        created_at=now,
+    )
+    cookie_token: str | None = None
+    tokens: AppTokens | None = None
+    if client == "app":
+        tokens = _issue_app_pair(row, now)
+    else:
+        cookie_token = secrets.token_urlsafe(32)
+        row.token_hash = _hash(cookie_token)
+    session.add(row)
     session.flush()
-    closed = _trim_sessions(session, user.id, new.id)
-    log_event(session, user.id, EVENT_SITE_LOGIN, {"method": method})
+    closed = _trim_sessions(session, user.id, row.id, client)
+    log_event(session, user.id, EVENT_SITE_LOGIN, {"method": method, "client": client})
     session.commit()
     if closed:
-        logger.info("Вход на сайт: лимит устройств — закрыто старых сессий: %s", closed)
-    logger.info("Вход на сайт (%s): сессия открыта, telegram_id=%s", method, user.telegram_id)
-    return raw, Viewer(role=role_of(user, now), user=user, session_expires_at=session_expires_at, session_id=new.id)
+        logger.info("Вход: лимит устройств (%s) — закрыто старых сессий: %s", client, closed)
+    logger.info("Вход (%s, %s): сессия открыта, user_id=%s", method, client, user.id)
+    return Opened(viewer=_viewer(user, row, now), cookie_token=cookie_token, tokens=tokens)
 
 
 def resolve_viewer(session: Session, raw: str | None) -> Viewer:
-    """Кто за кукой. Любое сомнение — гость (не ошибка: гостю сайт открыт)."""
+    """Кто за cookie сайта. Любое сомнение — гость (не ошибка: гостю сайт открыт).
+
+    Скользящий срок: раз в `LAST_SEEN_REFRESH` отмечаем визит и, если прошла
+    половина срока, продлеваем (`session_extended` у Viewer нет — cookie
+    переставляет `/auth/me`, см. `api/auth.py`).
+    """
     if not raw:
         return GUEST
-    row = session.scalar(select(SiteSession).where(SiteSession.token_hash == _hash(raw)))
+    row = session.scalar(
+        select(SiteSession).where(SiteSession.token_hash == _hash(raw), SiteSession.client == "web")
+    )
     if row is None:
         return GUEST
     now = _now()
@@ -259,8 +385,74 @@ def resolve_viewer(session: Session, raw: str | None) -> Viewer:
     last_seen = _aware(row.last_seen_at)
     if last_seen is None or now - last_seen > LAST_SEEN_REFRESH:
         row.last_seen_at = now
+        ttl = session_ttl("web")
+        if expires_at - now < ttl / 2:
+            row.expires_at = now + ttl
         session.commit()
-    return Viewer(role=role_of(user, now), user=user, session_expires_at=expires_at, session_id=row.id)
+    return _viewer(user, row, now)
+
+
+def resolve_bearer(session: Session, access_token: str) -> Viewer:
+    """Кто за `Authorization: Bearer`. В отличие от cookie, неверный токен — НЕ
+    гость, а `TokenError`: приложение по коду обновит токен или поведёт на вход."""
+    row = session.scalar(select(SiteSession).where(SiteSession.access_hash == _hash(access_token)))
+    if row is None:
+        raise TokenError("invalid_token")
+    now = _now()
+    if _aware(row.expires_at) <= now:
+        raise TokenError("session_expired")
+    if _aware(row.access_expires_at) <= now:
+        raise TokenError("token_expired")
+    user = session.get(BotUser, row.user_id)
+    if user is None:
+        raise TokenError("invalid_token")
+    last_seen = _aware(row.last_seen_at)
+    if last_seen is None or now - last_seen > LAST_SEEN_REFRESH:
+        row.last_seen_at = now
+        session.commit()
+    return _viewer(user, row, now)
+
+
+def refresh_app_tokens(session: Session, refresh_token: str) -> tuple[AppTokens, Viewer]:
+    """Обновить пару токенов приложения (ротация refresh, срок сессии продлевается).
+
+    Предъявлен refresh, погашенный прошлой ротацией: в первые
+    `REFRESH_REUSE_GRACE` — гонка двух запросов, просто отказ; позже — его
+    кто-то сохранил, сессия закрывается целиком (украденный refresh бесполезен).
+    """
+    if not refresh_token:
+        raise TokenError("invalid_token")
+    hashed = _hash(refresh_token)
+    now = _now()
+    row = session.scalar(
+        select(SiteSession).where(
+            SiteSession.client == "app",
+            or_(SiteSession.token_hash == hashed, SiteSession.prev_token_hash == hashed),
+        )
+    )
+    if row is None:
+        raise TokenError("invalid_token")
+    if row.token_hash != hashed:
+        rotated_at = _aware(row.rotated_at)
+        if rotated_at is not None and now - rotated_at <= REFRESH_REUSE_GRACE:
+            raise TokenError("refresh_rotated")
+        logger.warning("Повтор погашенного refresh-токена: сессия %s закрыта (user_id=%s)", row.id, row.user_id)
+        session.delete(row)
+        session.commit()
+        raise TokenError("refresh_reused")
+    if _aware(row.expires_at) <= now:
+        session.delete(row)
+        session.commit()
+        raise TokenError("session_expired")
+    user = session.get(BotUser, row.user_id)
+    if user is None:
+        raise TokenError("invalid_token")
+    row.prev_token_hash = row.token_hash
+    row.rotated_at = now
+    row.last_seen_at = now
+    tokens = _issue_app_pair(row, now)
+    session.commit()
+    return tokens, _viewer(user, row, now)
 
 
 def list_sessions(session: Session, viewer: Viewer) -> list[dict]:
@@ -275,6 +467,8 @@ def list_sessions(session: Session, viewer: Viewer) -> list[dict]:
         {
             "id": row.id,
             "device": row.device,
+            "client": row.client or "web",
+            "method": row.method,
             "created_at": row.created_at,
             "last_seen_at": row.last_seen_at,
             "current": row.id == viewer.session_id,
@@ -304,8 +498,27 @@ def revoke_other_sessions(session: Session, viewer: Viewer) -> int:
     return int(deleted.rowcount or 0)
 
 
+def session_id_for_access(session: Session, access_token: str) -> int | None:
+    """Сессия приложения по access — даже истёкшему (для выхода)."""
+    return session.scalar(select(SiteSession.id).where(SiteSession.access_hash == _hash(access_token)))
+
+
+def session_id_for_refresh(session: Session, refresh_token: str) -> int | None:
+    return session.scalar(
+        select(SiteSession.id).where(SiteSession.client == "app", SiteSession.token_hash == _hash(refresh_token))
+    )
+
+
+def revoke_session_by_id(session: Session, session_id: int | None) -> None:
+    if session_id is None:
+        return
+    session.execute(delete(SiteSession).where(SiteSession.id == session_id))
+    session.commit()
+
+
 def revoke_session(session: Session, raw: str | None) -> None:
+    """Выход сайта: закрыть сессию по cookie."""
     if not raw:
         return
-    session.execute(delete(SiteSession).where(SiteSession.token_hash == _hash(raw)))
+    session.execute(delete(SiteSession).where(SiteSession.token_hash == _hash(raw), SiteSession.client == "web"))
     session.commit()

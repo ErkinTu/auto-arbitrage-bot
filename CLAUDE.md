@@ -57,6 +57,11 @@ httpx, pydantic-settings. Зависимости через **uv**. Линт/т�
   **Матрица доступа** (задача 94, `feature/access-matrix`, 27.11.2026, на проде нет):
   что открыто роли и лимиты — одна таблица `services/access_matrix.py`; гейт — `require_capability`,
   фронту — `capabilities` в `/auth/me`. Новые гейты — только через неё. `docs/api/ACCESS_MATRIX.md`.
+  **Вход по почте и единый аккаунт** (задача 87, `feature/email-otp`, 03.12.2026, на проде нет):
+  аккаунт = `bot_users`, способы входа — `telegram_id` (nullable) + `user_identities` (почта); сессии одни
+  на всё — cookie сайта (15 дней скользящих) или Bearer приложения (access 15 мин + refresh 15 дней с
+  ротацией); права админа — 12 ч от входа. Аккаунт без Telegram — `is_active=false`: новое касание
+  юзеров из бота/worker не должно до него дойти. `docs/api/AUTH.md`.
 - **Время.** Контейнеры в UTC; всё расписание код считает сам по
   `SCHEDULER_TIMEZONE` (`Asia/Bishkek`). Контейнерный TZ не трогать.
 - **Расписание встроено в сервисы**, cron не нужен (кроме бэкапов).
@@ -603,6 +608,7 @@ AWS Lightsail, проект в `/home/ubuntu/car-analytics`, docker без sudo.
 | `docs/data/DB_QUERIES.md` | Готовые SQL-запросы |
 | `docs/admin/FRONTEND_TZ.md` | Тех.задание фронта (`../analytics-front`) |
 | `docs/admin/ADMIN_PANEL_PLAN.md` | Админ-панель: что сделано и как работает (§0), аудит, решения, что осталось. **Итерация 1 готова, в проде её нет** |
+| `docs/api/AUTH.md` | **Вход**: Telegram и почта, сессии сайта и токены приложения, лимиты, SMTP (задача 87) |
 | `docs/api/PUBLIC_API.md` | **Внешний API**: аудит 09.11.2026, лимиты/кэш, контракт ленты для сайта, порядок открытия |
 | `docs/planning/BEST_PICKS.md` | **«Лучшее сейчас» (сайт `/public/best` + бот `/best`)**: допуск, ярусы при нехватке, скор, порядок 5 новых + старые; план проверки «снято ли» |
 | `docs/planning/PLATFORM_ADR.md` | ADR: админка + фронт + сайт (монорепо, этапы, ветки) |

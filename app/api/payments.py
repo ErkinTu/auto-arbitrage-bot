@@ -157,12 +157,14 @@ async def finik_webhook(
     return _ok("subscription activated")
 
 
-async def _notify_paid(telegram_id: int, text: str) -> None:
+async def _notify_paid(telegram_id: int | None, text: str) -> None:
     """Сообщает пользователю об активации подписки прямым вызовом Bot API.
 
     Отдельный процесс от бота; sendMessage по HTTP не конфликтует с long-polling
     (конфликт даёт лишь второй getUpdates). Best-effort — сбой не валит webhook.
     """
+    if telegram_id is None:  # аккаунт по почте (задача 87): писать в Telegram некуда
+        return
     settings = get_settings()
     token = settings.telegram_bot_token
     if not token:

@@ -173,7 +173,7 @@ class AdminMe(BaseModel):
 
 class AdminUserItem(BaseModel):
     id: int
-    telegram_id: int
+    telegram_id: int | None
     username: str | None
     first_name: str | None
     # Статус на момент запроса, по датам (`admin_users.effective_status`), а не
@@ -222,7 +222,7 @@ class AdminUserAccess(BaseModel):
 
 class AdminUserShort(BaseModel):
     id: int
-    telegram_id: int
+    telegram_id: int | None
     username: str | None
 
 
@@ -292,7 +292,7 @@ class AdminSiteSession(BaseModel):
 
 class AdminUserDetail(BaseModel):
     id: int
-    telegram_id: int
+    telegram_id: int | None
     username: str | None
     first_name: str | None
     access_status: str
@@ -658,9 +658,14 @@ class PublicFeedFacets(BaseModel):
 
 
 class SiteUser(BaseModel):
-    telegram_id: int
+    id: int
+    # NULL — аккаунт без Telegram (вошёл по почте).
+    telegram_id: int | None
     username: str | None
     first_name: str | None
+    email: str | None = None
+    # Способы входа аккаунта: telegram, email.
+    methods: list[str] = []
 
 
 class SiteAccess(BaseModel):
@@ -672,6 +677,8 @@ class SiteAccess(BaseModel):
 class SiteDevice(BaseModel):
     id: int
     device: str | None
+    client: Literal["web", "app"] = "web"
+    method: str | None = None
     created_at: datetime | None
     last_seen_at: datetime | None
     current: bool
@@ -694,6 +701,80 @@ class SiteMe(BaseModel):
     access: SiteAccess | None
     session_expires_at: datetime | None = None
     capabilities: dict[str, SiteCapability] = {}
+    # Расширенные права (у админа) спят: вход старше SITE_ADMIN_FRESH_HOURS, роль —
+    # как у обычного аккаунта, нужен повторный вход. Имя без «admin» — схема уходит партнёрам.
+    reauth_required: bool = False
+
+
+AuthClient = Literal["web", "app"]
+
+
+class AppTokens(BaseModel):
+    """Токены приложения (`client="app"`): access — в `Authorization: Bearer`,
+    refresh — только в `POST /auth/refresh` (одноразовый, каждый раз новый)."""
+
+    token_type: Literal["Bearer"] = "Bearer"
+    access_token: str
+    access_expires_at: datetime
+    refresh_token: str
+    refresh_expires_at: datetime
+
+
+class AuthResult(SiteMe):
+    """Ответ входа любым способом. Сайт: cookie в заголовке, `tokens` = null.
+    Приложение: `tokens`. `is_new` — аккаунт только что создан (первый вход по почте)."""
+
+    tokens: AppTokens | None = None
+    is_new: bool = False
+
+
+class LoginExchangeRequest(BaseModel):
+    token: str
+    client: AuthClient = "web"
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str = Field(min_length=10, max_length=200)
+
+
+class LogoutRequest(BaseModel):
+    """Приложение может прислать refresh: закроется его сессия, даже если access истёк."""
+
+    refresh_token: str | None = Field(default=None, max_length=200)
+
+
+class EmailStartRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    # login — вход/регистрация; link — привязать почту к вошедшему аккаунту (нужна сессия).
+    purpose: Literal["login", "link"] = "login"
+
+
+class EmailStartResult(BaseModel):
+    """Ответ одинаковый для любого адреса — по нему не узнать, есть ли аккаунт."""
+
+    sent: bool = True
+    email: str  # маска: i***@gmail.com
+    expires_at: datetime
+    resend_after: int  # секунд до «Отправить ещё раз»
+    code_length: int = 6
+
+
+class EmailVerifyRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    code: str = Field(min_length=4, max_length=12)
+    purpose: Literal["login", "link"] = "login"
+    client: AuthClient = "web"
+
+
+class EmailLinkRequest(BaseModel):
+    token: str = Field(min_length=10, max_length=100)
+    client: AuthClient = "web"
+
+
+class TgLoginStartRequest(BaseModel):
+    client: AuthClient = "web"
+    # true — подключить Telegram к вошедшему аккаунту (нужна сессия), а не войти.
+    link: bool = False
 
 
 class TgLoginStart(BaseModel):
@@ -715,6 +796,7 @@ class TgLoginPoll(BaseModel):
 
     status: Literal["pending", "confirmed", "denied", "expired"]
     me: SiteMe | None = None
+    tokens: AppTokens | None = None
 
 
 # --- Фильтры уведомлений (профиль сайта = фильтры бота) ------------------------

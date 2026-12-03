@@ -81,6 +81,7 @@ def paywall_candidates(session: Session, now: datetime | None = None) -> list[Bo
         session.scalars(
             select(BotUser).where(
                 BotUser.trial_expires_at.is_not(None),
+                BotUser.telegram_id.is_not(None),  # аккаунт по почте: бот ему не пишет
                 BotUser.trial_expires_at <= now,
                 BotUser.trial_expired_notified_at.is_(None),
                 # Оплатил (или получил бонусные дни) — пейвол неуместен.

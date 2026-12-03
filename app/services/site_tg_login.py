@@ -16,6 +16,10 @@
 
 Роль и подписка в сессии не хранятся: `site_auth.role_of` считает их по боту на
 каждом запросе. Секреты (nonce, poll) — только sha256 в базе.
+
+Тот же поток для приложения (`client="app"` — опрос отдаёт пару токенов вместо
+cookie) и для привязки Telegram к вошедшему аккаунту (`link_user_id`: вошёл по
+почте → «Подключить Telegram» → аккаунты объединяются, `accounts.link_telegram`).
 """
 
 from __future__ import annotations
@@ -33,7 +37,8 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models import BotUser, SiteLoginRequest
-from app.services.site_auth import Viewer, device_label, open_site_session
+from app.services import accounts
+from app.services.site_auth import CLIENTS, Opened, device_label, open_site_session
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +90,9 @@ def _expired(row: SiteLoginRequest, now: datetime) -> bool:
     return _aware(row.expires_at) <= now
 
 
-def start_request(session: Session, *, user_agent: str | None) -> StartedLogin:
+def start_request(
+    session: Session, *, user_agent: str | None, client: str = "web", link_user_id: int | None = None
+) -> StartedLogin:
     settings = get_settings()
     if not settings.site_url or not settings.bot_username:
         raise LoginUnavailable
@@ -103,6 +110,8 @@ def start_request(session: Session, *, user_agent: str | None) -> StartedLogin:
             code=code,
             device=device_label(user_agent),
             expires_at=expires_at,
+            client=client if client in CLIENTS else "web",
+            link_user_id=link_user_id,
         )
     )
     session.commit()
@@ -172,8 +181,11 @@ def answer(session: Session, request_id: int, telegram_id: int, choice: str) -> 
     return "confirmed" if ok else "denied"
 
 
-def poll(session: Session, poll_token: str, *, user_agent: str | None) -> tuple[PollStatus, tuple[str, Viewer] | None]:
-    """Опрос сайта. `confirmed` — ровно один раз, вместе с новой сессией."""
+def poll(session: Session, poll_token: str, *, user_agent: str | None) -> tuple[PollStatus, Opened | None]:
+    """Опрос сайта. `confirmed` — ровно один раз, вместе с новой сессией.
+
+    Привязка (`link_user_id`): аккаунт, начавший запрос, объединяется с Telegram-
+    аккаунтом (`accounts.AccountConflict` — наружу, ручка отвечает 409)."""
     row = session.scalar(select(SiteLoginRequest).where(SiteLoginRequest.poll_hash == _hash(poll_token)))
     if row is None:
         return "expired", None
@@ -196,4 +208,18 @@ def poll(session: Session, poll_token: str, *, user_agent: str | None) -> tuple[
     if user is None:
         session.commit()
         return "expired", None
-    return "confirmed", open_site_session(session, user, user_agent=user_agent, method="button")
+    method = "button"
+    if row.link_user_id is not None:
+        current = session.get(BotUser, row.link_user_id)
+        if current is None:
+            session.commit()
+            return "expired", None
+        try:
+            user = accounts.link_telegram(session, current, user)
+        except accounts.AccountConflict:
+            session.commit()  # запрос погашен: повтор того же конфликта не нужен
+            raise
+        method = "tg_link"
+    return "confirmed", open_site_session(
+        session, user, user_agent=user_agent, method=method, client=row.client or "web"
+    )

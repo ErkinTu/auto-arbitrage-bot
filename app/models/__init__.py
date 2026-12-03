@@ -2,6 +2,7 @@ from app.models.entities import (
     AccessBlock,
     AdminLoginToken,
     AdminSession,
+    AuthCode,
     SiteLoginRequest,
     SiteLoginToken,
     SiteSession,
@@ -30,6 +31,7 @@ from app.models.entities import (
     UserBlock,
     UserEvent,
     UserFilter,
+    UserIdentity,
     WatchedListing,
 )
 
@@ -38,6 +40,7 @@ __all__ = [
     "AccessBlock",
     "AdminLoginToken",
     "AdminSession",
+    "AuthCode",
     "SiteLoginRequest",
     "SiteLoginToken",
     "SiteSession",
@@ -66,4 +69,5 @@ __all__ = [
     "UserBlock",
     "UserEvent",
     "UserFilter",
+    "UserIdentity",
 ]

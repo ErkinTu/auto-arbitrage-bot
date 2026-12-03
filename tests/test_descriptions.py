@@ -82,11 +82,13 @@ def test_lalafo_description_saved_by_sync_and_never_fetched_on_demand(db, monkey
     assert "description" not in item.analytics_payload()  # вне payload_hash
 
 
-def test_session_ttl_week_and_admin_hour() -> None:
+def test_session_ttl_web_and_app() -> None:
+    """Сроки задачи 87 (03.12.2026): сайт и refresh приложения — 15 дней без визита,
+    access — 15 минут; права админа — 12 ч от входа (`test_auth_accounts.py`)."""
     from datetime import timedelta as td
 
-    from app.models import BotUser
-    from app.services.site_auth import session_ttl
+    from app.services.site_auth import access_ttl, session_ttl
 
-    assert session_ttl(BotUser(is_superuser=False)) == td(days=7)
-    assert session_ttl(BotUser(is_superuser=True)) == td(hours=1)
+    assert session_ttl("web") == td(days=15)
+    assert session_ttl("app") == td(days=15)
+    assert access_ttl() == td(minutes=15)

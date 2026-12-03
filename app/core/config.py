@@ -107,19 +107,49 @@ class Settings(BaseSettings):
     # обхода (sync._schedule_feed_reveal); 0 — сразу, как раньше.
     site_feed_spread_seconds: int = 300
     public_feed_max_limit: int = 48
-    # Вход на сайт через бота (`/login`): срок ссылки и сессии обычного
-    # пользователя (7 дней). Админу — `site_admin_session_ttl_hours` (1 ч).
+    # Вход на сайт через бота (`/login`): срок ссылки.
     site_login_token_ttl_minutes: int = 10
     # Вход кнопкой «Войти через Telegram»: сколько живёт запрос входа (подтвердить в
     # боте и вернуться на сайт), `services/site_tg_login.py`.
     site_tg_login_ttl_minutes: int = 5
-    site_session_ttl_days: int = 7
-    # Админ на сайте — короткая сессия (база пользователей с телефона); у старой
-    # панели своя `admin_session_ttl_hours`. Решение владельца 11.11.2026: 1 ч.
-    site_admin_session_ttl_hours: int = 1
+    # Сессия сайта (cookie): дней без визита до выхода — срок скользящий,
+    # продлевается при использовании (задача 87, 03.12.2026; было 7 дней от входа).
+    site_session_ttl_days: int = 15
+    # Права админа на сайте — часов с момента входа (было: вся сессия админа 1 ч).
+    # Дальше сессия жива, но роль — как у обычного аккаунта, пока не войдёт заново.
+    site_admin_fresh_hours: int = 12
     # Устройств (сессий) на пользователя сайта: новый вход выбивает самое
     # старое — подписку не раздать на всех (решение владельца 11.11.2026).
     site_max_sessions: int = 2
+    # Приложение (задача 87): access-токен в `Authorization: Bearer` (минуты) и
+    # refresh (дни без использования; одноразовый, ротация). Лимит устройств —
+    # отдельно от браузеров: сайт + приложение не выбивают друг друга.
+    site_app_access_ttl_minutes: int = 15
+    site_app_refresh_ttl_days: int = 15
+    site_app_max_sessions: int = 2
+
+    # --- Вход по почте: код из письма (задача 87, services/email_login.py) -----
+    # Пусто — вход по почте выключен (ручки отвечают 503). `console` — письмо
+    # пишется в лог (ТОЛЬКО разработка: код виден в логах), `smtp` — отправка.
+    mail_backend: str = ""
+    mail_from: str = ""  # «SKUPKA <no-reply@домен>»; домен — с SPF/DKIM/DMARC
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_starttls: bool = True  # 587 + STARTTLS; для 465 — smtp_ssl
+    smtp_ssl: bool = False
+    smtp_timeout_seconds: float = 15.0
+    email_code_ttl_minutes: int = 10
+    email_code_max_attempts: int = 5
+    # Повтор письма на тот же адрес — не раньше чем через N секунд; потолки — на
+    # адрес и на IP, в часе и в сутках. Считаются по `auth_codes` в базе, а не в
+    # памяти процесса: переживают рестарт и годятся для нескольких воркеров.
+    email_resend_seconds: int = 60
+    email_sends_per_hour: int = 5
+    email_sends_per_day: int = 10
+    email_ip_sends_per_hour: int = 10
+    email_ip_sends_per_day: int = 30
     # Фильтры уведомлений с сайта (`api/me_filters.py`): пауза между изменениями
     # одного человека и потолок в час (создать/изменить/удалить) — сайт не должен
     # стать способом дёргать базу и бота сериями; сообщение «фильтр изменён на

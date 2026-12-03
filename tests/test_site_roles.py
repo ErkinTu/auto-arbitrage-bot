@@ -96,7 +96,9 @@ def test_guest_me(env) -> None:
     client, _ = env
     body = client.get("/api/v1/auth/me").json()
     caps = body.pop("capabilities")
-    assert body == {"role": "guest", "user": None, "access": None, "session_expires_at": None}
+    assert body == {
+        "role": "guest", "user": None, "access": None, "session_expires_at": None, "reauth_required": False
+    }
     assert caps["feed"]["allowed"] and caps["analytics"] == {
         "allowed": False, "need": "subscriber", "limit": None, "period": None,
     }
