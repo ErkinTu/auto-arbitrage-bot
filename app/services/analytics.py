@@ -9,6 +9,7 @@ from typing import Sequence
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.services.same_car import one_per_car
 from app.models import Brand, CarModel, DailyMarketStat, Generation, Listing
 from app.services.stats import mileage_bucket
 
@@ -141,6 +142,7 @@ def estimate_price(
     conditions = [
         Listing.is_active.is_(True),
         Listing.analytics_eligible.is_(True),
+        one_per_car(),  # копии одной машины — один голос (задача 98)
         Listing.brand_id == brand.id,
         Listing.car_model_id == car_model.id,
         Listing.year == year,

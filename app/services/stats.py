@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from sqlalchemy import delete, insert, select, update
 from sqlalchemy.orm import Session
 
+from app.services.same_car import one_per_car
 from app.core.config import get_settings
 from app.models import DailyMarketStat, Listing
 from app.services.regions import is_foreign
@@ -139,6 +140,8 @@ def rebuild_daily_market_stats(
         ).where(
             Listing.is_active.is_(True),
             Listing.analytics_eligible.is_(True),
+            # Одна машина — один голос в средней (задача 98): копии группы не считаем.
+            one_per_car(),
             Listing.last_seen_at >= seen_after,
             Listing.current_price_usd.is_not(None),
             Listing.brand_id.is_not(None),

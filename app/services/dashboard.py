@@ -14,6 +14,7 @@ from __future__ import annotations
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.services.same_car import one_per_car
 from app.models import Brand, Listing
 
 # Одна и та же выборка «годно для аналитики» во всех цифрах дашборда: активное,
@@ -22,6 +23,7 @@ _ANALYTICS_FILTER = (
     Listing.is_active.is_(True),
     Listing.analytics_eligible.is_(True),
     Listing.current_price_usd.is_not(None),
+    one_per_car(),  # копии одной машины — один голос (задача 98)
 )
 
 # То же самое, но без условия на цену: по нему считаются марки и модели.

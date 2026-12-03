@@ -178,6 +178,11 @@ class Listing(Base, TimestampMixin):
     # OUTLIER_PRICE_MEDIAN_MULTIPLE). Ставит/снимает пересчёт статистики; NULL —
     # не проверялось (мелкая когорта, зарубежное, давно не видели). Лента прячет True.
     price_suspect: Mapped[bool | None] = mapped_column(Boolean)
+    # Группа «та же машина» (задача 98, services/same_car.py): у всех копий одной машины —
+    # id представителя (копия, где данных больше). NULL — копий нет. Лента, «Лучшее»,
+    # счётчики и средняя цена берут только представителя (`same_car.one_per_car`);
+    # копии открываются по ссылке и видны блоком «та же машина» на странице авто.
+    car_group_id: Mapped[int | None] = mapped_column(Integer, index=True)
     # Признак номера: HMAC-SHA256 цифр (services/phones.py). Не стирается при
     # снятии, ставится сам при записи номера (слушатель внизу файла).
     seller_phone_hash: Mapped[str | None] = mapped_column(String(64), index=True)

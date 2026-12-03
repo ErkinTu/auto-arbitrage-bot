@@ -138,3 +138,97 @@ def test_hash_pass_then_rebuild_and_api(client) -> None:  # noqa: F811
     feed = api.get("/api/v1/public/feed").json()["items"]
     counts = {x["id"]: x["same_car_count"] for x in feed}
     assert counts[encode(new_id)] == 1 and counts[encode(broken_id)] == 0
+
+
+# --- группы: копии скрыты, одна машина — один голос (задача 98) ---------------------
+
+
+def test_clusters_join_chains_through_any_member() -> None:
+    groups = same_car.clusters([(1, 2), (2, 3), (10, 11)])
+    assert sorted(sorted(g) for g in groups) == [[1, 2, 3], [10, 11]]
+
+
+def _group_of_three(Factory, ids):
+    """Одна машина трижды: mashina (полная), lalafo (беднее), lalafo снятое."""
+    with Factory() as s:
+        rich = _listing(s, ids, image_urls=[f"https://x/{n}.jpg" for n in range(6)], engine_volume=2.5,
+                        gearbox="Автомат", drive_type="Передний", body_type="Седан",
+                        current_price_usd=21000)
+        poor = _listing(s, ids, source_id=ids["lalafo"], image_urls=None, mileage_km=None,
+                        current_price_usd=20500)
+        gone = _listing(s, ids, source_id=ids["lalafo"], is_active=False, deactivated_at=NOW,
+                        current_price_usd=22000)
+        other = _listing(s, ids, current_price_usd=30000)
+        ids_ = rich.id, poor.id, gone.id, other.id
+    with Factory() as s:
+        stats = same_car.regroup(s, [(ids_[1], ids_[2]), (ids_[2], ids_[0])])  # связь через снятое
+        s.commit()
+    assert stats["groups"] == 1 and stats["hidden"] == 1
+    return ids_
+
+
+def test_copies_hidden_in_feed_count_and_similar_but_open_by_link(client) -> None:  # noqa: F811
+    from app.models import Listing
+
+    api, Factory, ids = client
+    rich, poor, gone, other = _group_of_three(Factory, ids)
+    with Factory() as s:
+        assert {s.get(Listing, x).car_group_id for x in (rich, poor, gone)} == {rich}
+        assert s.get(Listing, other).car_group_id is None
+    feed = api.get("/api/v1/public/feed").json()["items"]
+    assert {x["id"] for x in feed} == {encode(rich), encode(other)}  # lalafo-копия скрыта
+    assert next(x for x in feed if x["id"] == encode(rich))["same_car_count"] == 2
+    assert api.get("/api/v1/public/feed/count").json()["count"] == 2
+    # Копия открывается по ссылке; в «та же машина» — вся группа, в продаже первыми.
+    detail = api.get(f"/api/v1/public/listings/{encode(poor)}").json()
+    assert [x["id"] for x in detail["same_car"]] == [encode(rich), encode(gone)]
+    rich_detail = api.get(f"/api/v1/public/listings/{encode(rich)}").json()
+    assert {x["id"] for x in rich_detail["same_car"]} == {encode(poor), encode(gone)}
+    # Похожие: копии нет.
+    similar = api.get(f"/api/v1/public/listings/{encode(other)}/similar").json()
+    assert encode(poor) not in {x["id"] for x in similar}
+
+
+def test_regroup_is_idempotent_and_clears_dissolved(client) -> None:  # noqa: F811
+    from app.models import Listing
+
+    _, Factory, ids = client
+    rich, poor, gone, _ = _group_of_three(Factory, ids)
+    with Factory() as s:
+        assert same_car.regroup(s, [(poor, gone), (gone, rich)])["changed"] == 0
+        assert same_car.regroup(s, [])["changed"] == 3  # пар больше нет — группа распалась
+        s.commit()
+        assert all(s.get(Listing, x).car_group_id is None for x in (rich, poor, gone))
+
+
+def test_representative_is_active_and_richest() -> None:
+    from types import SimpleNamespace as N
+
+    base = dict(engine_volume=None, gearbox=None, drive_type=None, body_type=None, steering_wheel=None,
+                description=None, seller_phone_hash=None, customs_status="unknown", image_url=None,
+                source_updated_at=None, first_seen_at=NOW)
+    poor = N(id=1, is_active=True, mileage_km=None, image_urls=None, **base)
+    rich = N(id=2, is_active=True, mileage_km=90_000, image_urls=["a", "b", "c"], **base)
+    richer_but_gone = N(id=3, is_active=False, mileage_km=1, image_urls=["a"] * 10, **base)
+    assert same_car.pick_representative([poor, rich, richer_but_gone]).id == 2
+    assert same_car.pick_representative([richer_but_gone]) is None
+
+
+def test_market_average_counts_one_car_once(client) -> None:  # noqa: F811
+    from app.models import DailyMarketStat
+    from app.services.stats import rebuild_daily_market_stats
+
+    _, Factory, ids = client
+    with Factory() as s:
+        main = _listing(s, ids, current_price_usd=10000, analytics_eligible=True)
+        copies = [_listing(s, ids, current_price_usd=10000, analytics_eligible=True) for _ in range(3)]
+        others = [_listing(s, ids, current_price_usd=p, analytics_eligible=True) for p in (20000, 20000)]
+        group = [main.id] + [c.id for c in copies]
+    with Factory() as s:
+        same_car.regroup(s, [(group[0], x) for x in group[1:]])
+        s.commit()
+        rebuild_daily_market_stats(s)
+        rows = s.query(DailyMarketStat).all()
+        samples = sum(r.sample_count for r in rows)
+        assert samples == 3  # 1 (группа) + 2, а не 6
+        assert len(others) == 2

@@ -191,6 +191,10 @@ def _upgrade_postgres_schema() -> None:
         "CREATE INDEX IF NOT EXISTS ix_site_sessions_prev_token_hash ON site_sessions (prev_token_hash)",
         "ALTER TABLE site_login_requests ADD COLUMN IF NOT EXISTS link_user_id INTEGER REFERENCES bot_users(id) ON DELETE CASCADE",
         "ALTER TABLE site_login_requests ADD COLUMN IF NOT EXISTS client VARCHAR(8) NOT NULL DEFAULT 'web'",
+        # Группа «та же машина» (задача 98): nullable, заполняет часовой пересчёт пар
+        # (services/same_car.py) — бэкфилла нет, первая группировка через час после выката.
+        "ALTER TABLE listings ADD COLUMN IF NOT EXISTS car_group_id INTEGER",
+        "CREATE INDEX IF NOT EXISTS ix_listings_car_group_id ON listings (car_group_id)",
     )
     for statement in statements:
         _apply(statement)
