@@ -553,6 +553,27 @@ class UserIdentity(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class UserFavorite(Base):
+    """Избранное аккаунта (задача 88, `services/favorites.py`): общее для сайта,
+    приложения и (позже) бота. Гость держит избранное в localStorage; при входе сайт
+    переносит его сюда (`POST /me/favorites/import`), дальше источник правды — сервер.
+
+    `price_usd_at_add` — цена в момент добавления: «подешевело с тех пор, как вы
+    сохранили» и будущее уведомление «было → стало» (`last_notified_price_usd` —
+    своя дедупликация, не `sent_notifications`).
+    """
+
+    __tablename__ = "user_favorites"
+    __table_args__ = (Index("ix_user_favorites_user_added", "user_id", "added_at"),)
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("bot_users.id", ondelete="CASCADE"), primary_key=True)
+    listing_id: Mapped[int] = mapped_column(ForeignKey("listings.id", ondelete="CASCADE"), primary_key=True, index=True)
+    added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    price_usd_at_add: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+    notify_drop: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"), nullable=False)
+    last_notified_price_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+
+
 class AuthCode(Base):
     """Код входа из письма (6 цифр) и ссылка из того же письма (задача 87, `services/email_login.py`).
 

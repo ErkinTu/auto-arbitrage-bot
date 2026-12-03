@@ -127,6 +127,10 @@ class Settings(BaseSettings):
     site_app_access_ttl_minutes: int = 15
     site_app_refresh_ttl_days: int = 15
     site_app_max_sessions: int = 2
+    # Избранное в аккаунте (задача 88): сколько машин хранить по ролям. Гость — в
+    # localStorage браузера (50, держит сайт). Лишнее не отрезается молча — 409.
+    site_favorites_user_limit: int = 200
+    site_favorites_subscriber_limit: int = 1000
 
     # --- Вход по почте: код из письма (задача 87, services/email_login.py) -----
     # Пусто — вход по почте выключен (ручки отвечают 503). `console` — письмо

@@ -120,6 +120,8 @@ def absorb(session: Session, source: BotUser, target: BotUser) -> None:
     if not is_bare(session, source):
         raise AccountConflict("account_conflict", "Этот способ входа уже привязан к другому аккаунту.")
     session.execute(update(UserIdentity).where(UserIdentity.user_id == source.id).values(user_id=target.id))
+    import app.services.favorites  # noqa: F401 — регистрирует свой перенос в MERGE_HOOKS
+
     for hook in MERGE_HOOKS:
         hook(session, source.id, target.id)
     session.execute(update(UserEvent).where(UserEvent.user_id == source.id).values(user_id=target.id))

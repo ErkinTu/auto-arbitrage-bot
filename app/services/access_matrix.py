@@ -45,6 +45,12 @@ def _filters_limit() -> dict[Role, int | None]:
     return {"user": n, "subscriber": n, "admin": n}
 
 
+def _favorites_limit() -> dict[Role, int | None]:
+    s = get_settings()
+    return {"user": s.site_favorites_user_limit, "subscriber": s.site_favorites_subscriber_limit,
+            "admin": s.site_favorites_subscriber_limit}
+
+
 def _preview_limit() -> dict[Role, int | None]:
     return {"user": get_settings().site_filter_preview_free_per_day, "subscriber": None, "admin": None}
 
@@ -55,6 +61,14 @@ _CAPABILITIES: tuple[Capability, ...] = (
     Capability("listing.market", "Оценка рынка в карточке и на странице авто", "guest"),
     Capability("estimate", "«Оценить авто»: цена и диапазон", "guest"),
     # --- вошёл ---
+    Capability(
+        "favorites",
+        "Избранное в аккаунте (на всех устройствах)",
+        "user",
+        limits=_favorites_limit,
+        period="total",
+        note="гость — в браузере, до 50",
+    ),
     Capability("push_filters.view", "Мои фильтры уведомлений: просмотр и удаление", "user"),
     Capability(
         "push_filters.preview",

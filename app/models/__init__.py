@@ -30,6 +30,7 @@ from app.models.entities import (
     SyncTarget,
     UserBlock,
     UserEvent,
+    UserFavorite,
     UserFilter,
     UserIdentity,
     WatchedListing,
@@ -68,6 +69,7 @@ __all__ = [
     "SyncTarget",
     "UserBlock",
     "UserEvent",
+    "UserFavorite",
     "UserFilter",
     "UserIdentity",
 ]

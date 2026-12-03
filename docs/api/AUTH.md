@@ -99,7 +99,27 @@ SMTP_STARTTLS=true
 уйдут в спам. Amazon SES: подтвердить домен, выйти из sandbox (заявка). Пустой
 `MAIL_BACKEND` — вход по почте выключен (503), остальное работает как раньше.
 
-## 6. Что не сделано (следующие шаги)
+## 6. Избранное аккаунта (задача 88, ветка `feature/account-favorites`)
+
+Гость — localStorage браузера (до 50), сервер не участвует (`/public/listings?ids=`).
+Вошёл — сервер, общий для сайта и приложения: `services/favorites.py`, `api/me_favorites.py`,
+таблица `user_favorites` (+ цена в момент добавления). Лимит — матрица доступа `favorites`:
+user 200, subscriber/admin 1000 (`SITE_FAVORITES_*_LIMIT`).
+
+| Ручка (`/api/v1/me/favorites`) | Что |
+|---|---|
+| `GET` | `{items: [{listing, added_at, price_usd_at_add}], count, limit}` — в продаже сверху, снятые в конце |
+| `GET /ids` | `{ids, count, limit}` — для сердечек (лёгкий) |
+| `PUT /{id}` | добавить: 201 `added: true`, повтор 200 `added: false`; 409 `limit_reached`; 404 |
+| `DELETE /{id}` | убрать (идемпотентно) |
+| `POST /import` `{ids: [...]}` | перенос localStorage при входе: `added`, `already`, `skipped_limit`, `unknown` + итоговые `ids` |
+
+Сайт: после входа — `import` локального списка, дальше сердечки по `/ids`, localStorage
+— кэш; при выходе — очистить локальный список. Слияние аккаунтов переносит избранное.
+«Подешевело: было → стало» (поле `last_notified_price_usd` готово) — после решения
+владельца, кому слать (вопрос №3 разбора 27).
+
+## 7. Что не сделано (следующие шаги)
 
 - Фронт: экраны входа по почте, `/login/email`, способы входа в профиле (задача 87, фронт).
 - Капча (Cloudflare Turnstile) при подозрительной частоте — когда появятся реальные атаки.

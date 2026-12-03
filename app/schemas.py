@@ -799,6 +799,47 @@ class TgLoginPoll(BaseModel):
     tokens: AppTokens | None = None
 
 
+# --- Избранное аккаунта (api/me_favorites.py, задача 88) -------------------------
+
+
+class FavoriteIds(BaseModel):
+    """id избранного (публичные; число — если публичные id выключены), новые первыми."""
+
+    ids: list[str]
+    count: int
+    limit: int | None
+
+
+class FavoriteChange(FavoriteIds):
+    added: bool
+
+
+class FavoriteItem(BaseModel):
+    listing: PublicListing
+    added_at: datetime
+    # Цена в момент добавления: «подешевело на $N с тех пор, как вы сохранили».
+    price_usd_at_add: float | None
+
+
+class FavoritesList(BaseModel):
+    items: list[FavoriteItem]
+    count: int
+    limit: int | None
+
+
+class FavoriteImport(BaseModel):
+    ids: list[str] = Field(default_factory=list, max_length=200)
+
+
+class FavoriteImportResult(FavoriteIds):
+    added: int
+    already: int
+    # Не поместились в лимит роли — сайт показывает «перенесли N из M».
+    skipped_limit: int
+    # Непонятные или пропавшие из базы id локального списка.
+    unknown: int
+
+
 # --- Фильтры уведомлений (профиль сайта = фильтры бота) ------------------------
 
 
