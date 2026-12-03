@@ -9,6 +9,7 @@ import httpx
 from PIL import Image
 
 from app.models import ListingPhotoHash, ListingSameCar
+from app.services.public_ids import encode
 from app.services import photo_hashes, same_car
 from app.services.photo_hashes import dhash, frame_urls, hash_pass
 from app.services.same_car import Item, match_pairs
@@ -130,10 +131,10 @@ def test_hash_pass_then_rebuild_and_api(client) -> None:  # noqa: F811
         assert same_car.rebuild(s, now=datetime.now(timezone.utc))["pairs"] == 1
         assert s.query(ListingSameCar).count() == 2
 
-    detail = api.get(f"/api/v1/public/listings/{new_id}").json()
-    assert [x["id"] for x in detail["same_car"]] == [old_id]
+    detail = api.get(f"/api/v1/public/listings/{encode(new_id)}").json()
+    assert [x["id"] for x in detail["same_car"]] == [encode(old_id)]
     assert detail["same_car"][0]["is_active"] is False
     assert detail["same_car_count"] == 1
     feed = api.get("/api/v1/public/feed").json()["items"]
     counts = {x["id"]: x["same_car_count"] for x in feed}
-    assert counts[new_id] == 1 and counts[broken_id] == 0
+    assert counts[encode(new_id)] == 1 and counts[encode(broken_id)] == 0

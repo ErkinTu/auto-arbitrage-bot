@@ -26,6 +26,7 @@ from app.models import (
 from app.core.config import get_settings
 from app.schemas import PublicListingDetail
 from app.services.public_feed import FeedFilter, decode_cursor, feed_count, feed_page
+from app.services.public_ids import encode as tok
 
 
 def _now() -> datetime:
@@ -322,8 +323,8 @@ def test_favorites_include_inactive(client) -> None:
     with Factory() as s:
         sold = _listing(s, ids, is_active=False, deactivated_at=_now())
         live = _listing(s, ids)
-    items = http.get("/api/v1/public/listings", params={"ids": f"{sold.id},{live.id},999"}).json()
-    assert [(i["id"], i["is_active"]) for i in items] == [(sold.id, False), (live.id, True)]
+    items = http.get("/api/v1/public/listings", params={"ids": f"{tok(sold.id)},{tok(live.id)},{tok(999)}"}).json()
+    assert [(i["id"], i["is_active"]) for i in items] == [(tok(sold.id), False), (tok(live.id), True)]
 
 
 def test_hd_image_for_mashina_only() -> None:
@@ -343,12 +344,12 @@ def test_listing_detail(client) -> None:
         )
         s.add(ListingPriceHistory(listing_id=listing.id, event_type="price_changed", price_usd=Decimal("21000"), observed_at=_now()))
         s.commit()
-    body = http.get(f"/api/v1/public/listings/{listing.id}").json()
+    body = http.get(f"/api/v1/public/listings/{tok(listing.id)}").json()
     assert body["images"] == ["https://cdn.example/1.jpg", "https://cdn.example/2.jpg"]
     assert body["photo_count"] == 2
     # Гостю оценка есть, а график истории цены — только с подпиской.
     assert body["price_history"] == [] and body["price_history_locked"] is True
-    assert http.get("/api/v1/public/listings/424242").status_code == 404
+    assert http.get(f"/api/v1/public/listings/{tok(424242)}").status_code == 404
 
 
 def test_public_responses_are_cacheable(client) -> None:
@@ -502,9 +503,9 @@ def test_region_filter_over_http_and_junk_facets(client) -> None:
         assert r.status_code == 200, r.text
         return {i["id"] for i in r.json()["items"]}
 
-    assert ids_for(region="bishkek") == {bish.id}
-    assert ids_for(region="issykkul,foreign") == {karakol.id, china.id}
-    assert village.id not in ids_for(region="chuy")
+    assert ids_for(region="bishkek") == {tok(bish.id)}
+    assert ids_for(region="issykkul,foreign") == {tok(karakol.id), tok(china.id)}
+    assert tok(village.id) not in ids_for(region="chuy")
     assert client.get("/api/v1/public/feed", params={"region": "mars"}).status_code == 422
 
     facets = client.get("/api/v1/public/feed/facets").json()
@@ -525,11 +526,11 @@ def test_similar_same_model_close_year_with_photo(client) -> None:
         _listing(s, ids, brand_id=ids["lexus"], car_model_id=ids["rx"])  # другая модель
         _listing(s, ids, year=2019, is_active=False)
 
-    r = client.get(f"/api/v1/public/listings/{me.id}/similar")
+    r = client.get(f"/api/v1/public/listings/{tok(me.id)}/similar")
     assert r.status_code == 200
     # Цена +50 % дальше, чем год −2 (6 % за год): единая мера близости.
-    assert [i["id"] for i in r.json()] == [close.id, older.id, far_price.id]
-    assert client.get("/api/v1/public/listings/999999/similar").status_code == 404
+    assert [i["id"] for i in r.json()] == [tok(close.id), tok(older.id), tok(far_price.id)]
+    assert client.get(f"/api/v1/public/listings/{tok(999999)}/similar").status_code == 404
 
 
 def test_similar_prefers_close_mileage(client) -> None:
@@ -539,8 +540,8 @@ def test_similar_prefers_close_mileage(client) -> None:
         me = _listing(s, ids, year=2019, mileage_km=60_000)
         worn = _listing(s, ids, year=2019, mileage_km=250_000)
         alike = _listing(s, ids, year=2019, mileage_km=70_000)
-    r = client.get(f"/api/v1/public/listings/{me.id}/similar")
-    assert [i["id"] for i in r.json()] == [alike.id, worn.id]
+    r = client.get(f"/api/v1/public/listings/{tok(me.id)}/similar")
+    assert [i["id"] for i in r.json()] == [tok(alike.id), tok(worn.id)]
 
 
 def test_spec_groups_over_http_cover_all_spellings(client) -> None:
@@ -555,9 +556,9 @@ def test_spec_groups_over_http_cover_all_spellings(client) -> None:
         assert r.status_code == 200, r.text
         return {i["id"] for i in r.json()["items"]}
 
-    assert ids_for(body_type="suv") == {a.id, b.id}
-    assert ids_for(gearbox="automatic") == {a.id, b.id}
-    assert ids_for(gearbox="manual", body_type="sedan") == {c.id}
+    assert ids_for(body_type="suv") == {tok(a.id), tok(b.id)}
+    assert ids_for(gearbox="automatic") == {tok(a.id), tok(b.id)}
+    assert ids_for(gearbox="manual", body_type="sedan") == {tok(c.id)}
     assert ids_for(drive="awd") == set()  # группа без объявлений — пусто, а не «всё»
 
 
@@ -623,12 +624,12 @@ def test_garbage_prices_are_hidden_everywhere(client) -> None:
         junk206 = _listing(s, ids, current_price_usd=Decimal("206"))
         absurd = _listing(s, ids, current_price_usd=Decimal("999999999"))
     feed = http.get("/api/v1/public/feed").json()["items"]
-    assert [i["id"] for i in feed] == [ok.id]
+    assert [i["id"] for i in feed] == [tok(ok.id)]
     assert http.get("/api/v1/public/feed/count").json()["count"] == 1
     for bad in (junk2, junk206, absurd):
-        assert http.get(f"/api/v1/public/listings/{bad.id}").status_code == 404
-    favs = http.get("/api/v1/public/listings", params={"ids": f"{junk2.id},{ok.id},{junk206.id}"}).json()
-    assert [i["id"] for i in favs] == [ok.id]
+        assert http.get(f"/api/v1/public/listings/{tok(bad.id)}").status_code == 404
+    favs = http.get("/api/v1/public/listings", params={"ids": f"{tok(junk2.id)},{tok(ok.id)},{tok(junk206.id)}"}).json()
+    assert [i["id"] for i in favs] == [tok(ok.id)]
 
 
 def test_warmup_fills_exactly_the_keys_the_home_page_requests(client, monkeypatch) -> None:
@@ -672,7 +673,7 @@ def test_lalafo_cards_get_the_light_photo_but_gallery_keeps_original(client) -> 
         lal = _listing(s, ids, source_id=ids["lalafo"], image_url=original, image_urls=None)
     item = http.get("/api/v1/public/feed").json()["items"][0]
     assert item["image_url"] == light and item["image_url_hd"] == light
-    detail = http.get(f"/api/v1/public/listings/{lal.id}").json()
+    detail = http.get(f"/api/v1/public/listings/{tok(lal.id)}").json()
     assert detail["images"] == [original]
 
 
@@ -692,7 +693,7 @@ def test_site_best_filters_orders_and_does_not_pad(client) -> None:
         _listing(s, ids, current_price_usd=Decimal("18300"), mileage_km=None, **dated)
         _listing(s, ids, current_price_usd=Decimal("18350"), image_urls=photos)
     body = http.get("/api/v1/public/best").json()
-    assert [i["id"] for i in body] == [good.id]
+    assert [i["id"] for i in body] == [tok(good.id)]
 
 
 def test_site_best_pins_displaced_after_top(client, monkeypatch) -> None:
@@ -818,15 +819,15 @@ def test_media_on_open_takes_fresh_photos_and_video_once_per_window(client, monk
     with Factory() as s:
         car = _listing(s, ids, image_urls=["https://s3.mashina.kg/images/2026-11-09/7/old_medium.webp"],
                        last_seen_at=_now() - timedelta(hours=3))
-    body = http.get(f"/api/v1/public/listings/{car.id}/media").json()
+    body = http.get(f"/api/v1/public/listings/{tok(car.id)}/media").json()
     assert body["video_id"] == "HdYFcHOd6jo" and body["photo_count"] == 2
     assert body["images"][0].endswith("aaa_large.webp")  # галерее — крупный вариант
-    detail = http.get(f"/api/v1/public/listings/{car.id}").json()  # кэш карточки обновлён
+    detail = http.get(f"/api/v1/public/listings/{tok(car.id)}").json()  # кэш карточки обновлён
     assert detail["video_id"] == "HdYFcHOd6jo" and len(detail["images"]) == 2
     from app.core.cache import response_cache
 
     response_cache.clear()
-    http.get(f"/api/v1/public/listings/{car.id}/media")
+    http.get(f"/api/v1/public/listings/{tok(car.id)}/media")
     assert calls == [car.id]  # в окне — без запроса к источнику
 
 
@@ -838,7 +839,7 @@ def test_gone_listing_hidden_but_data_and_phone_kept(client, monkeypatch) -> Non
     http, Factory, ids = client
     with Factory() as s:
         car = _listing(s, ids, last_seen_at=_now() - timedelta(hours=3))
-    body = http.get(f"/api/v1/public/listings/{car.id}/media").json()
+    body = http.get(f"/api/v1/public/listings/{tok(car.id)}/media").json()
     assert body["is_active"] is False
     with Factory() as s:
         row = s.get(Listing, car.id)
@@ -915,7 +916,7 @@ def test_favorites_are_watched_and_checked_by_background_pass(client, monkeypatc
         fav = _listing(s, ids, last_seen_at=_now() - timedelta(days=2))
         other = _listing(s, ids, last_seen_at=_now() - timedelta(days=2))
     gone_ids.add(fav.id)
-    http.get("/api/v1/public/listings", params={"ids": str(fav.id)})
+    http.get("/api/v1/public/listings", params={"ids": tok(fav.id)})
     with Factory() as s:
         assert [w.listing_id for w in s.scalars(select(WatchedListing))] == [fav.id]
         out = lv.run_due(s, {}, clock=lambda: 1e6)
@@ -969,50 +970,25 @@ def test_implausible_mileage_is_estimated_as_unknown(db) -> None:
     assert mileage_basis(270, date.today().year) == (True, "до 50 тыс. км")  # новая машина из салона
 
 
-# --- публичный id (Sqids, план 18.11 № 11) ---------------------------------------
+# --- токен объявления (03.12.2026) и старые ссылки -------------------------------
 
 ALPHABET = "kZ3qP8xW1mN5vB7cR2tY9uI4oL6eA0sDfGhJjKlzXCVbnMQwErTyUiOpaSdFgH"
+DIGIT_ALPHABET = "z9JjcfwGAR4tDdkslQXpL73TxV8vmNYOHISuUor6aMB0b1gnyPEC5FhqeWZ2Ki"
+
+
+def _sqid(listing_id: int, alphabet: str = ALPHABET) -> str:
+    from sqids import Sqids
+
+    return Sqids(alphabet=alphabet, min_length=6).encode([listing_id])
 
 
 @pytest.fixture()
-def sqids_on(monkeypatch):
+def legacy_open(monkeypatch):
+    """Окно старых ссылок открыто (сегодня последний день), алфавит Sqids задан."""
+    from datetime import date
+
     monkeypatch.setattr(get_settings(), "public_id_alphabet", ALPHABET)
-
-
-def test_public_id_roundtrip_and_canonical(sqids_on) -> None:
-    from app.services.public_ids import decode, encode
-
-    pid = encode(345153)
-    assert pid and not pid.isdigit() and len(pid) >= 6
-    assert decode(pid) == 345153
-    assert decode("345153") == 345153  # старые числовые ссылки пока живут
-    assert decode("не-id") is None and decode("0") is None and decode("9" * 12) is None
-
-
-def test_public_id_off_without_alphabet(monkeypatch) -> None:
-    from app.services.public_ids import decode, encode
-
-    monkeypatch.setattr(get_settings(), "public_id_alphabet", "")
-    assert encode(5) is None and decode("Q041bg") is None and decode("5") == 5
-
-
-def test_listing_routes_accept_public_id(client, sqids_on) -> None:
-    from app.services.public_ids import encode
-
-    http, Factory, ids = client
-    with Factory() as s:
-        _stat(s, ids, avg="25000")
-        car = _listing(s, ids)
-    pid = encode(car.id)
-    feed = http.get("/api/v1/public/feed").json()["items"][0]
-    assert feed["public_id"] == pid
-    assert http.get(f"/api/v1/public/listings/{pid}").json()["id"] == car.id
-    assert http.get("/api/v1/public/listings/zzzzzzzzzz").status_code == 404
-    assert [x["id"] for x in http.get(f"/api/v1/public/listings?ids={pid},{car.id}").json()] == [car.id]
-    assert http.get(f"/api/v1/public/feed?sort=similar&near={pid}").status_code == 200
-
-
-# --- числовой id: только отправленные ботом, лимит с IP (задача 97) -----------------
+    monkeypatch.setattr(get_settings(), "legacy_refs_until", date(2100, 1, 1))
 
 
 def _sent(Factory, listing_id: int) -> None:
@@ -1026,143 +1002,150 @@ def _sent(Factory, listing_id: int) -> None:
         s.commit()
 
 
-def test_numeric_link_only_for_bot_sent(client, sqids_on, caplog) -> None:
-    from app.services.public_ids import encode
+def test_token_roundtrip_and_canonical(monkeypatch) -> None:
+    from app.services.public_ids import TOKEN_LENGTH, decode_token, encode
+
+    tokens = [encode(n) for n in (1, 2, 3, 345153, 2**31 - 1)]
+    assert all(len(t) == TOKEN_LENGTH and t.isalnum() for t in tokens)
+    assert len(set(tokens)) == len(tokens)
+    assert [decode_token(t) for t in tokens] == [1, 2, 3, 345153, 2**31 - 1]
+    # Соседние id — непохожие токены: по одному не вывести следующий.
+    assert sum(a == b for a, b in zip(tokens[0], tokens[1])) < 5
+    # Подделка, мусор, другая длина — не токен.
+    forged = ("A" if tokens[3][0] != "A" else "B") + tokens[3][1:]
+    assert decode_token(forged) is None
+    assert decode_token("zzzzzzzzzzz") is None and decode_token("345153") is None and decode_token("") is None
+    # Другой ключ — другие токены, старые не открываются.
+    monkeypatch.setattr(get_settings(), "listing_token_key", "another-key")
+    assert encode(345153) != tokens[3] and decode_token(tokens[3]) != 345153
+
+
+def test_api_shows_only_tokens(client) -> None:
+    import base64
 
     http, Factory, ids = client
     with Factory() as s:
         _stat(s, ids, avg="25000")
+        cars = [_listing(s, ids) for _ in range(3)]
+    page = http.get("/api/v1/public/feed", params={"limit": 2}).json()
+    assert {i["id"] for i in page["items"]} <= {tok(c.id) for c in cars}
+    assert all(i["public_id"] == i["id"] for i in page["items"])
+    raw = base64.urlsafe_b64decode(page["next_cursor"] + "=" * (-len(page["next_cursor"]) % 4)).decode()
+    assert raw.split("|")[-1] in {tok(c.id) for c in cars}  # и в курсоре — токен, не число
+    nxt = http.get("/api/v1/public/feed", params={"limit": 2, "cursor": page["next_cursor"]}).json()
+    assert len(page["items"]) + len(nxt["items"]) == 3
+    detail = http.get(f"/api/v1/public/listings/{tok(cars[0].id)}").json()
+    assert detail["id"] == tok(cars[0].id)
+    assert http.get(f"/api/v1/public/feed?sort=similar&near={tok(cars[0].id)}").status_code == 200
+
+
+def test_numbers_and_sqids_closed_without_window(client, monkeypatch) -> None:
+    http, Factory, ids = client
+    monkeypatch.setattr(get_settings(), "public_id_alphabet", ALPHABET)
+    with Factory() as s:
+        car = _listing(s, ids)
+    _sent(Factory, car.id)  # даже присланное ботом — окно закрыто
+    for ref in (str(car.id), _sqid(car.id), "zzzzzzzzzzz"):
+        assert http.get(f"/api/v1/public/listings/{ref}").status_code == 404
+        assert http.get(f"/api/v1/public/listings/{ref}/similar").status_code == 404
+    assert http.get(f"/api/v1/public/listings?ids={car.id},{_sqid(car.id)},мусор").json() == []
+    # near старой ссылкой — обычная лента, не ошибка.
+    assert http.get(f"/api/v1/public/feed?sort=similar&near={car.id}").status_code == 200
+    assert http.get(f"/api/v1/public/listings/{tok(car.id)}").status_code == 200
+
+
+def test_legacy_window_sqid_and_bot_sent_number(client, legacy_open, caplog) -> None:
+    http, Factory, ids = client
+    with Factory() as s:
         sent = _listing(s, ids)
         other = _listing(s, ids)
     _sent(Factory, sent.id)
     with caplog.at_level("INFO", logger="app.services.numeric_links"):
-        got = http.get(f"/api/v1/public/listings/{sent.id}")
-        assert got.status_code == 200 and got.json()["public_id"] == encode(sent.id)
-        # Не отправлялось ботом — как несуществующее; части карточки — так же.
+        # Sqids-ссылка (18.11–03.12) открывается и отдаёт токен — сайт делает 301.
+        got = http.get(f"/api/v1/public/listings/{_sqid(other.id)}")
+        assert got.status_code == 200 and got.json()["id"] == tok(other.id)
+        # Число — только присланное ботом.
+        assert http.get(f"/api/v1/public/listings/{sent.id}").json()["id"] == tok(sent.id)
         assert http.get(f"/api/v1/public/listings/{other.id}").status_code == 404
-        assert http.get(f"/api/v1/public/listings/{other.id}/similar").status_code == 404
-        assert http.get(f"/api/v1/public/listings/{other.id}/description").status_code == 404
-        assert http.get(f"/api/v1/public/listings/{other.id}/media").status_code == 404
-    assert "result=ok" in caplog.text and "result=not_sent" in caplog.text
-    # Публичный id — без ограничений.
-    assert http.get(f"/api/v1/public/listings/{encode(other.id)}").status_code == 200
-    assert http.get(f"/api/v1/public/listings/{encode(other.id)}/similar").status_code == 200
-    # near числом — не принимается: образца нет, обычная лента (не 422 — сайт шлёт и цифровой public_id).
-    assert http.get(f"/api/v1/public/feed?sort=similar&near={sent.id}").status_code == 200
-    assert http.get("/api/v1/public/feed?sort=similar&near=не-id").status_code == 422
+    assert "legacy_link result=not_sent" in caplog.text
+    # near старой ссылкой не принимается и в окне.
+    assert http.get(f"/api/v1/public/feed?sort=similar&near={_sqid(other.id)}").status_code == 200
 
 
-def test_numeric_link_daily_limit_per_ip(client, sqids_on, monkeypatch, caplog) -> None:
+def test_legacy_window_closes_after_date(client, legacy_open, monkeypatch) -> None:
+    from datetime import date
+
     http, Factory, ids = client
-    monkeypatch.setattr(get_settings(), "numeric_link_daily_limit", 3)
     with Factory() as s:
-        _stat(s, ids, avg="25000")
-        sent = _listing(s, ids)
-    _sent(Factory, sent.id)
-    # Попытки мимо (перебор) тоже съедают лимит.
-    assert http.get("/api/v1/public/listings/999998").status_code == 404
-    assert http.get(f"/api/v1/public/listings/{sent.id}").status_code == 200
-    assert http.get(f"/api/v1/public/listings/{sent.id}").status_code == 200
+        car = _listing(s, ids)
+    assert http.get(f"/api/v1/public/listings/{_sqid(car.id)}").status_code == 200
+    monkeypatch.setattr(get_settings(), "legacy_refs_until", date(2000, 1, 1))
+    assert http.get(f"/api/v1/public/listings/{_sqid(car.id)}").status_code == 404
+
+
+def test_legacy_link_daily_limit_per_ip(client, legacy_open, monkeypatch, caplog) -> None:
+    http, Factory, ids = client
+    monkeypatch.setattr(get_settings(), "numeric_link_daily_limit", 2)
+    with Factory() as s:
+        car = _listing(s, ids)
+    assert http.get(f"/api/v1/public/listings/{_sqid(car.id)}").status_code == 200
+    assert http.get(f"/api/v1/public/listings/{_sqid(car.id)}").status_code == 200
     with caplog.at_level("WARNING", logger="app.services.numeric_links"):
-        assert http.get(f"/api/v1/public/listings/{sent.id}").status_code == 404
-    assert "result=limit" in caplog.text
+        assert http.get(f"/api/v1/public/listings/{_sqid(car.id)}").status_code == 404
+    assert "legacy_link result=limit" in caplog.text
+    # Токен лимит старых ссылок не тратит.
+    assert http.get(f"/api/v1/public/listings/{tok(car.id)}").status_code == 200
 
 
-def test_numeric_ids_capped_per_ip(client, sqids_on, monkeypatch) -> None:
-    from app.services.public_ids import encode
-
+def test_legacy_ids_capped_per_ip(client, legacy_open, monkeypatch) -> None:
     http, Factory, ids = client
     monkeypatch.setattr(get_settings(), "numeric_ids_daily_limit", 2)
     with Factory() as s:
-        _stat(s, ids, avg="25000")
         cars = [_listing(s, ids) for _ in range(4)]
-    # Старое избранное числами: бот не нужен, но не больше потолка в сутки.
-    first = http.get(f"/api/v1/public/listings?ids={cars[0].id},{cars[1].id},{cars[2].id}").json()
-    assert sorted(x["id"] for x in first) == sorted([cars[0].id, cars[1].id])
-    assert {x["public_id"] for x in first} == {encode(cars[0].id), encode(cars[1].id)}
-    # Потолок исчерпан: числа выпадают, публичные id — как всегда.
-    second = http.get(f"/api/v1/public/listings?ids={cars[2].id},{encode(cars[3].id)}").json()
-    assert [x["id"] for x in second] == [cars[3].id]
+    first = http.get(f"/api/v1/public/listings?ids={cars[0].id},{_sqid(cars[1].id)},{cars[2].id}").json()
+    assert sorted(x["id"] for x in first) == sorted([tok(cars[0].id), tok(cars[1].id)])
+    # Потолок исчерпан: старые выпадают, токены — нет.
+    second = http.get(f"/api/v1/public/listings?ids={cars[2].id},{tok(cars[3].id)}").json()
+    assert [x["id"] for x in second] == [tok(cars[3].id)]
 
 
-def test_numeric_refs_open_when_not_strict(client, sqids_on, monkeypatch) -> None:
-    http, Factory, ids = client
-    monkeypatch.setattr(get_settings(), "numeric_links_strict", False)
-    with Factory() as s:
-        _stat(s, ids, avg="25000")
-        car = _listing(s, ids)
-    assert http.get(f"/api/v1/public/listings/{car.id}").status_code == 200
-    assert http.get(f"/api/v1/public/feed?sort=similar&near={car.id}").status_code == 200
-
-
-def test_site_header_forces_rule_when_not_strict(client, sqids_on, monkeypatch) -> None:
-    """NUMERIC_LINKS_STRICT=false (мобильное приложение на числах), но сайт шлёт
-    `X-Numeric-Strict: 1` — адрес `/car/<число>` на сайте не перебирается."""
-    http, Factory, ids = client
-    monkeypatch.setattr(get_settings(), "numeric_links_strict", False)
-    with Factory() as s:
-        _stat(s, ids, avg="25000")
-        sent = _listing(s, ids)
-        other = _listing(s, ids)
-    _sent(Factory, sent.id)
-    site = {"X-Numeric-Strict": "1"}
-    assert http.get(f"/api/v1/public/listings/{other.id}").status_code == 200  # приложение
-    assert http.get(f"/api/v1/public/listings/{other.id}", headers=site).status_code == 404
-    assert http.get(f"/api/v1/public/listings/{sent.id}", headers=site).status_code == 200
-
-
-def test_numeric_refs_open_without_public_ids(client, monkeypatch) -> None:
-    """Публичный id выключен (пустой алфавит) — сайт ходит по числу, ограничений нет."""
-    http, Factory, ids = client
-    monkeypatch.setattr(get_settings(), "public_id_alphabet", "")
-    with Factory() as s:
-        _stat(s, ids, avg="25000")
-        car = _listing(s, ids)
-    assert http.get(f"/api/v1/public/listings/{car.id}").status_code == 200
-    assert [x["id"] for x in http.get(f"/api/v1/public/listings?ids={car.id}").json()] == [car.id]
-
-
-# --- публичный id из одних цифр (ревью задачи 97, 01.12.2026) ------------------------
-# В алфавите Sqids есть цифры: при этом алфавите encode(5300) == "731606",
-# encode(28364) == "759706". Такая строка — публичный id, если объявление есть.
-DIGIT_ALPHABET = "z9JjcfwGAR4tDdkslQXpL73TxV8vmNYOHISuUor6aMB0b1gnyPEC5FhqeWZ2Ki"
-
-
-@pytest.fixture(params=[True, False], ids=["strict", "lenient"])
-def digit_sqids(request, monkeypatch):
-    monkeypatch.setattr(get_settings(), "public_id_alphabet", DIGIT_ALPHABET)
-    monkeypatch.setattr(get_settings(), "numeric_links_strict", request.param)
-    return request.param
-
-
-def test_digit_public_id_is_public_not_number(client, digit_sqids, monkeypatch) -> None:
-    from app.services.public_ids import encode
-
-    assert encode(5300) == "731606" and encode(28364) == "759706"
-    http, Factory, ids = client
-    monkeypatch.setattr(get_settings(), "numeric_ids_daily_limit", 1)
-    with Factory() as s:
-        _stat(s, ids, avg="25000")
-        car = _listing(s, ids, id=5300)
-        shadow = _listing(s, ids, id=731606)  # тот же номер, что и публичный id машины 5300
-        other = _listing(s, ids, id=759706)  # его публичный id-строка — объявления 28364 нет
+def test_digit_sqid_is_sqid_not_number(client, legacy_open, monkeypatch) -> None:
+    """Sqids бывал из одних цифр: такая строка — Sqids, если объявление есть, иначе — число."""
     from app.services.public_ids import Ref, resolve
 
+    monkeypatch.setattr(get_settings(), "public_id_alphabet", DIGIT_ALPHABET)
+    assert _sqid(5300, DIGIT_ALPHABET) == "731606" and _sqid(28364, DIGIT_ALPHABET) == "759706"
+    http, Factory, ids = client
     with Factory() as s:
-        assert resolve(s, "731606") == Ref(car.id, False)
-        assert resolve(s, "759706") == Ref(other.id, True)
-        assert resolve(s, "731605") == Ref(731605, True)
+        car = _listing(s, ids, id=5300)
+        _listing(s, ids, id=731606)  # тот же номер, что и Sqids машины 5300
+        other = _listing(s, ids, id=759706)  # его Sqids-строка — объявления 28364 нет
+    with Factory() as s:
+        assert resolve(s, "731606") == Ref(car.id, "sqid")
+        assert resolve(s, "759706") == Ref(other.id, "number")
+        assert resolve(s, "731605") == Ref(731605, "number")
+        assert resolve(s, tok(car.id)) == Ref(car.id, "token")
     got = http.get("/api/v1/public/listings/731606")
-    assert got.status_code == 200 and got.json()["id"] == car.id and got.json()["public_id"] == "731606"
-    assert http.get("/api/v1/public/listings/731606/similar").status_code == 200
-    assert http.get("/api/v1/public/feed?sort=similar&near=731606").status_code == 200
-    # Избранное: цифровой публичный id — не число, суточный потолок чисел не тратит.
-    for _ in range(3):
-        assert [x["id"] for x in http.get("/api/v1/public/listings?ids=731606").json()] == [car.id]
-    # Каноничная строка, но такого объявления нет — это номер из базы, правила чисел.
-    numeric = http.get("/api/v1/public/listings/759706")
-    if digit_sqids:
-        assert numeric.status_code == 404  # бот не отправлял
-    else:
-        assert numeric.status_code == 200 and numeric.json()["id"] == other.id
-    assert shadow.id == 731606
+    assert got.status_code == 200 and got.json()["id"] == tok(car.id)
+    assert http.get("/api/v1/public/listings/759706").status_code == 404  # число, бот не отправлял
+
+
+def test_resolve_old_favorites_to_tokens(client, monkeypatch) -> None:
+    """Переезд избранного браузера: старая ссылка → токен, только в окне и в пределах потолка."""
+    from datetime import date
+
+    http, Factory, ids = client
+    monkeypatch.setattr(get_settings(), "public_id_alphabet", ALPHABET)
+    with Factory() as s:
+        a, b = _listing(s, ids), _listing(s, ids)
+    refs = f"{a.id},{_sqid(b.id)},{tok(a.id)},мусор,999999"
+    closed = http.get("/api/v1/public/listings/resolve", params={"refs": refs}).json()["tokens"]
+    assert closed == {str(a.id): None, _sqid(b.id): None, tok(a.id): tok(a.id), "мусор": None, "999999": None}
+    monkeypatch.setattr(get_settings(), "legacy_refs_until", date(2100, 1, 1))
+    opened = http.get("/api/v1/public/listings/resolve", params={"refs": refs}).json()["tokens"]
+    assert opened == {str(a.id): tok(a.id), _sqid(b.id): tok(b.id), tok(a.id): tok(a.id), "мусор": None, "999999": None}
+    monkeypatch.setattr(get_settings(), "numeric_ids_daily_limit", 1)
+    limiter_reset = __import__("app.core.ratelimit", fromlist=["limiter"]).limiter
+    limiter_reset.reset()
+    capped = http.get("/api/v1/public/listings/resolve", params={"refs": f"{a.id},{_sqid(b.id)}"}).json()["tokens"]
+    assert list(capped.values()).count(None) == 1

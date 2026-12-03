@@ -2,7 +2,22 @@ from typing import Annotated, Literal
 
 from datetime import date, datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
+
+
+def _listing_token(value: object) -> object:
+    """Число объявления из базы → токен (`services/public_ids.py`). Наружу объявление
+    уходит только токеном: сервисы работают с числом, а превращение — здесь, в схеме
+    ответа, чтобы ни одна ручка не отдала число по забывчивости."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        from app.services.public_ids import encode
+
+        return encode(value)
+    return value
+
+
+# Токен объявления: 11 символов base62. В ответах — вместо числового id.
+ListingToken = Annotated[str, BeforeValidator(_listing_token)]
 
 
 class EstimateResponse(BaseModel):
@@ -111,14 +126,14 @@ class YearItem(BaseModel):
 
 
 class RepresentativeListing(BaseModel):
-    id: int
+    id: ListingToken
     title: str
     image_url: str | None
     source_url: str
 
 
 class AnomalyItem(BaseModel):
-    id: int
+    id: ListingToken
     title: str
     year: int
     mileage_km: int | None
@@ -537,9 +552,10 @@ class PublicDescription(BaseModel):
 
 
 class PublicListing(BaseModel):
-    id: int
-    # Публичный id для адресов сайта (`/car/Q041bg`, Sqids); null — выключено (PUBLIC_ID_ALPHABET пуст).
-    public_id: str | None = None
+    # Токен объявления (`/car/<id>`, все ручки принимают его). Числа наружу нет.
+    id: ListingToken
+    # То же, что `id` (поле осталось для клиентов, которые читали `public_id`; уберём).
+    public_id: ListingToken | None = None
     brand: str
     model: str
     year: int | None
@@ -825,6 +841,12 @@ class FavoritesList(BaseModel):
     items: list[FavoriteItem]
     count: int
     limit: int | None
+
+
+class RefsResolveResult(BaseModel):
+    """Старая ссылка → токен; null — не узнана, окно перехода закрыто или исчерпан лимит."""
+
+    tokens: dict[str, str | None]
 
 
 class FavoriteImport(BaseModel):

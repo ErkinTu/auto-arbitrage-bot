@@ -62,6 +62,12 @@ httpx, pydantic-settings. Зависимости через **uv**. Линт/т�
   на всё — cookie сайта (15 дней скользящих) или Bearer приложения (access 15 мин + refresh 15 дней с
   ротацией); права админа — 12 ч от входа. Аккаунт без Telegram — `is_active=false`: новое касание
   юзеров из бота/worker не должно до него дойти. `docs/api/AUTH.md`.
+- **Объявление наружу — только токен** (03.12.2026, `feature/listing-tokens`, на проде нет;
+  `services/public_ids.py`): id, зашифрованный `LISTING_TOKEN_KEY` (секрет, не менять), 11 символов.
+  Число превращает в токен схема ответа (`schemas.ListingToken`) — сервисы работают с числом; курсор
+  ленты и кнопки бота (`keyboards._ListingButton`) — тоже токен. Старые ссылки (числа, Sqids) — только
+  до `LEGACY_REFS_UNTIL` и с лимитом на IP (`services/numeric_links.py`). Новое поле с id объявления в
+  публичном ответе — тип `ListingToken`, не `int`. `docs/api/PUBLIC_API.md`.
 - **Время.** Контейнеры в UTC; всё расписание код считает сам по
   `SCHEDULER_TIMEZONE` (`Asia/Bishkek`). Контейнерный TZ не трогать.
 - **Расписание встроено в сервисы**, cron не нужен (кроме бэкапов).

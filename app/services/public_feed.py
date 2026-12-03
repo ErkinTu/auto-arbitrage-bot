@@ -132,7 +132,8 @@ def encode_cursor(sort: Sort, listing: Listing, *, by_seen: bool = False) -> str
         key = (listing.first_seen_at if by_seen else source_dates.fresh_value(listing)).isoformat()
     else:
         key = str(listing.current_price_usd)
-    raw = f"{_cursor_kind(sort, by_seen)}|{key}|{listing.id}"
+    # id — токеном: курсор виден клиенту (base64), число в нём выдавало бы базу.
+    raw = f"{_cursor_kind(sort, by_seen)}|{key}|{public_ids.encode(listing.id)}"
     return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
 
 
@@ -140,11 +141,14 @@ def decode_cursor(sort: Sort, cursor: str, *, by_seen: bool = False) -> tuple[ob
     try:
         padded = cursor + "=" * (-len(cursor) % 4)
         raw = base64.urlsafe_b64decode(padded.encode()).decode()
-        kind, key, listing_id = raw.split("|")
+        kind, key, token = raw.split("|")
         if kind != _cursor_kind(sort, by_seen):
             raise CursorError("cursor belongs to another sort")
         value: object = datetime.fromisoformat(key) if sort == "fresh" else Decimal(key)
-        return value, int(listing_id)
+        listing_id = public_ids.decode_token(token)
+        if listing_id is None:
+            raise CursorError("bad cursor")
+        return value, listing_id
     except (ValueError, binascii.Error, UnicodeDecodeError) as exc:
         raise CursorError("bad cursor") from exc
 
@@ -591,7 +595,7 @@ def serialize(
     gallery = [url for url in (listing.image_urls or []) if real_photo(url)]
     return {
         "id": listing.id,
-        # Для адресов сайта: /car/<public_id> (Sqids, services/public_ids.py); null — выключено.
+        # Наружу — только токен: `id` превращает в него схема ответа (schemas.ListingToken).
         "public_id": public_ids.encode(listing.id),
         "brand": brand,
         "model": model,

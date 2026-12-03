@@ -20,6 +20,7 @@ from app.db.session import get_session
 from app.main import app
 from app.models import Brand, BotUser, CarModel, Listing, Source, UserFavorite
 from app.services import mailer, site_tg_login
+from app.services.public_ids import encode as tok
 from app.services.site_auth import open_site_session
 
 
@@ -84,37 +85,37 @@ def _login_tg(client, Factory, tg: int, **kw) -> int:
 def test_guest_gets_401(env) -> None:
     client, _, _ = env
     assert client.get("/api/v1/me/favorites").status_code == 401
-    assert client.put("/api/v1/me/favorites/1").status_code == 401
+    assert client.put(f"/api/v1/me/favorites/{tok(1)}").status_code == 401
 
 
 def test_add_list_remove_idempotent(env) -> None:
     client, _, _ = env
     _login_tg(client, *env[1:2], 100)
-    first = client.put("/api/v1/me/favorites/2")
-    assert first.status_code == 201 and first.json() == {"added": True, "ids": ["2"], "count": 1, "limit": 200}
-    again = client.put("/api/v1/me/favorites/2")
+    first = client.put(f"/api/v1/me/favorites/{tok(2)}")
+    assert first.status_code == 201 and first.json() == {"added": True, "ids": [tok(2)], "count": 1, "limit": 200}
+    again = client.put(f"/api/v1/me/favorites/{tok(2)}")
     assert again.status_code == 200 and again.json()["added"] is False and again.json()["count"] == 1
-    client.put("/api/v1/me/favorites/3")  # снятое
-    client.put("/api/v1/me/favorites/4")
+    client.put(f"/api/v1/me/favorites/{tok(3)}")  # снятое
+    client.put(f"/api/v1/me/favorites/{tok(4)}")
 
     listed = client.get("/api/v1/me/favorites").json()
     # Сначала в продаже (новые сверху), снятое — в конце.
-    assert [item["listing"]["id"] for item in listed["items"]] == [4, 2, 3]
+    assert [item["listing"]["id"] for item in listed["items"]] == [tok(4), tok(2), tok(3)]
     assert listed["items"][0]["price_usd_at_add"] == 15004.0 and listed["count"] == 3
-    assert client.get("/api/v1/me/favorites/ids").json()["ids"] == ["4", "3", "2"]
+    assert client.get("/api/v1/me/favorites/ids").json()["ids"] == [tok(4), tok(3), tok(2)]
 
-    assert client.delete("/api/v1/me/favorites/2").json()["ids"] == ["4", "3"]
-    assert client.delete("/api/v1/me/favorites/2").status_code == 200  # повтор — не ошибка
-    assert client.put("/api/v1/me/favorites/999").status_code == 404
+    assert client.delete(f"/api/v1/me/favorites/{tok(2)}").json()["ids"] == [tok(4), tok(3)]
+    assert client.delete(f"/api/v1/me/favorites/{tok(2)}").status_code == 200  # повтор — не ошибка
+    assert client.put(f"/api/v1/me/favorites/{tok(999)}").status_code == 404
 
 
 def test_limit_by_role(env, monkeypatch) -> None:
     client, Factory, _ = env
     monkeypatch.setattr(get_settings(), "site_favorites_user_limit", 2)
     _login_tg(client, Factory, 101)
-    client.put("/api/v1/me/favorites/1")
-    client.put("/api/v1/me/favorites/2")
-    over = client.put("/api/v1/me/favorites/4")
+    client.put(f"/api/v1/me/favorites/{tok(1)}")
+    client.put(f"/api/v1/me/favorites/{tok(2)}")
+    over = client.put(f"/api/v1/me/favorites/{tok(4)}")
     assert over.status_code == 409 and over.json()["detail"]["code"] == "limit_reached"
     assert client.get("/api/v1/auth/me").json()["capabilities"]["favorites"]["limit"] == 2
 
@@ -129,28 +130,28 @@ def test_import_local_list_keeps_order_and_skips_junk(env, monkeypatch) -> None:
     client, Factory, _ = env
     monkeypatch.setattr(get_settings(), "site_favorites_user_limit", 3)
     _login_tg(client, Factory, 103)
-    client.put("/api/v1/me/favorites/5")  # уже на сервере (с другого устройства)
-    res = client.post("/api/v1/me/favorites/import", json={"ids": ["6", "5", "999", "zzz", "1", "2"]})
+    client.put(f"/api/v1/me/favorites/{tok(5)}")  # уже на сервере (с другого устройства)
+    res = client.post("/api/v1/me/favorites/import", json={"ids": [tok(6), tok(5), tok(999), "zzz", tok(1), tok(2)]})
     assert res.status_code == 200
     body = res.json()
     assert body["added"] == 2 and body["already"] == 1 and body["skipped_limit"] == 1 and body["unknown"] == 2
     # Локальный порядок (6 новее 1) сохранён, серверное (5) — на своём месте.
-    assert body["ids"] == ["6", "1", "5"]
+    assert body["ids"] == [tok(6), tok(1), tok(5)]
     # Повтор импорта безопасен.
-    assert client.post("/api/v1/me/favorites/import", json={"ids": ["6", "1"]}).json()["added"] == 0
+    assert client.post("/api/v1/me/favorites/import", json={"ids": [tok(6), tok(1)]}).json()["added"] == 0
 
 
 def test_same_favorites_on_two_devices(env) -> None:
     """Сайт (cookie) и приложение (Bearer) видят одно избранное."""
     client, Factory, _ = env
     uid = _login_tg(client, Factory, 104)
-    client.put("/api/v1/me/favorites/7")
+    client.put(f"/api/v1/me/favorites/{tok(7)}")
     with Factory() as s:
         app_tokens = open_site_session(s, s.get(BotUser, uid), user_agent="SkupkaApp/1.0", method="button",
                                        client="app").tokens
     client.cookies.clear()
     res = client.get("/api/v1/me/favorites/ids", headers={"Authorization": f"Bearer {app_tokens.access_token}"})
-    assert res.json()["ids"] == ["7"]
+    assert res.json()["ids"] == [tok(7)]
 
 
 def test_favorites_follow_account_merge(env) -> None:
@@ -159,8 +160,8 @@ def test_favorites_follow_account_merge(env) -> None:
     client.post("/api/v1/auth/email/start", json={"email": "a@example.com"})
     code = re.match(r"(\d{6}) ", sent[-1].subject).group(1)
     client.post("/api/v1/auth/email/verify", json={"email": "a@example.com", "code": code})
-    client.put("/api/v1/me/favorites/1")
-    client.put("/api/v1/me/favorites/2")
+    client.put(f"/api/v1/me/favorites/{tok(1)}")
+    client.put(f"/api/v1/me/favorites/{tok(2)}")
 
     with Factory() as s:
         tg = BotUser(telegram_id=105, username="u105", access_status="revoked")
@@ -178,6 +179,6 @@ def test_favorites_follow_account_merge(env) -> None:
     assert client.post("/api/v1/auth/tg/poll", json={"poll_token": started["poll_token"]}).json()["status"] == "confirmed"
 
     ids = client.get("/api/v1/me/favorites/ids").json()["ids"]
-    assert sorted(ids) == ["1", "2"]
+    assert sorted(ids) == sorted([tok(1), tok(2)])
     with Factory() as s:
         assert set(s.scalars(select(UserFavorite.user_id)).all()) == {tg_id}

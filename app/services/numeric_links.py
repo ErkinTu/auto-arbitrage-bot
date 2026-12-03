@@ -1,40 +1,30 @@
-"""Числовой id объявления в публичном API (задача 97, 01.12.2026).
+"""Старые ссылки на объявления: числа из базы и Sqids (03.12.2026; до этого — задача 97).
 
-Вопрос владельца 23.11: `/car/350000` вела 301 на `/car/Vj6P5E` — значит, базу
-всё ещё можно перебирать с единицы, получая публичные id. Публичный id (Sqids,
-`services/public_ids.py`) прячет число, только если число не принимается.
-Сразу отказаться от чисел нельзя: живут старые ссылки и избранное сайта в
-localStorage (до 01.12.2026 — числа). Поэтому, пока публичный id включён и
-`NUMERIC_LINKS_STRICT=true`:
+С 03.12 объявление открывается по токену (`services/public_ids.py`). Старые виды
+ссылок — `/car/345153` (до 18.11) и `/car/Vj6P5E` (Sqids, 18.11–03.12) — живут в
+закладках, разосланных ссылках и в избранном браузеров (localStorage). Чтобы они
+пережили переход, но базу нельзя было перебирать, старая ссылка принимается, только
+пока открыто окно перехода, и в пределах лимита с IP:
 
-* адрес и карточка по числу (`/public/listings/{n}` и её `/media`,
-  `/description`, `/similar`) — только для объявлений, которые бот кому-то
-  отправлял (`sent_notifications`): ссылки из бота должны жить; остальное — 404,
-  как несуществующее (не подсказываем, что номер занят);
-* не больше `NUMERIC_LINK_DAILY_LIMIT` таких обращений в сутки с IP — считаются
-  все попытки, в том числе мимо; сверх — тоже 404;
-* `?ids=` (избранное со старыми числовыми записями — сайт переводит их на
-  публичный id по этому ответу) бота не требует, но число id в сутки с IP
-  ограничено `NUMERIC_IDS_DAILY_LIMIT`; лишние молча выпадают из ответа (сайт
-  повторит в другой день);
-* `near=` ленты числом — не принимается (сайт шлёт только публичный id);
-* каждое обращение — в журнал (logger `app.services.numeric_links`).
+* окно — `LEGACY_REFS_UNTIL` (дата по Бишкеку включительно). Не задано или прошло —
+  старые ссылки не принимаются вовсе (404, как несуществующее);
+* адрес и карточка (`/public/listings/{ref}` и её `/media`, `/description`,
+  `/similar`): не больше `NUMERIC_LINK_DAILY_LIMIT` старых ссылок в сутки с IP;
+  число — ещё и только для объявлений, которые бот кому-то отправлял;
+* `?ids=` и импорт избранного — переезд избранного: не больше
+  `NUMERIC_IDS_DAILY_LIMIT` старых id в сутки с IP, лишние молча выпадают;
+* `near=` ленты — только токен.
 
-Что считать числом, решает `public_ids.resolve`: строка из цифр, которая к тому
-же каноничный публичный id существующего объявления, — публичный id, не число.
-
-Лимитер — общий токен-бакет памяти процесса (`core/ratelimit.py`): «30 в сутки»
-= бакет на 30 с пополнением 30/1440 в минуту. Сброс при рестарте api и при
-переполнении ключей — осознанно (общий Redis-лимитер — задача 92).
-
-Позже (не сделано, по дате): через 2–3 недели после перевода избранного
-`/public/listings/{id}` и `?ids=` принимают только публичный id; затем (ID-4)
-числа — 404 совсем.
+Ответ на старую ссылку несёт токен (`id`), сайт по нему делает 301 на новый адрес,
+а избранное в браузере — переписывает. Каждое обращение — в журнал (этот logger).
+Лимитер — память процесса (`core/ratelimit.py`), сброс при рестарте api — осознанно.
 """
 
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -42,14 +32,20 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.ratelimit import Policy, limiter
 from app.models import SentNotification
+from app.services.public_ids import Ref
 
 logger = logging.getLogger(__name__)
 
 
-def strict() -> bool:
-    """Ограничения действуют: публичный id включён и строгий режим не снят."""
+def legacy_open(now: datetime | None = None) -> bool:
+    """Окно перехода открыто: старые ссылки ещё принимаются."""
     settings = get_settings()
-    return bool(settings.public_id_alphabet) and settings.numeric_links_strict
+    until = settings.legacy_refs_until
+    if until is None:
+        return False
+    tz = ZoneInfo(settings.scheduler_timezone)
+    today = (now or datetime.now(timezone.utc)).astimezone(tz).date()
+    return today <= until
 
 
 def _daily(name: str, per_day: int) -> Policy:
@@ -63,34 +59,44 @@ def sent_by_bot(session: Session, listing_id: int) -> bool:
     )
 
 
-def allow_link(session: Session, listing_id: int, ip: str, *, path: str, force: bool = False) -> bool:
-    """Можно ли открыть объявление по числу (адрес, карточка, её части).
-
-    `force` — правило действует и при NUMERIC_LINKS_STRICT=false: так спрашивает сайт
-    (`X-Numeric-Strict: 1` из middleware `/car/<число>`), чтобы адреса сайта не
-    перебирались, пока мобильное приложение ещё ходит по числам. Подделка заголовка
-    только ужесточает правило для самого клиента."""
-    if not (strict() or (force and get_settings().public_id_alphabet)):
+def allow_link(session: Session, ref: Ref, ip: str, *, path: str) -> bool:
+    """Можно ли открыть объявление по этой ссылке (адрес, карточка, её части)."""
+    if not ref.legacy:
         return True
-    per_day = get_settings().numeric_link_daily_limit
-    if per_day > 0 and not limiter.hit(_daily("numeric.link", per_day), ip).allowed:
-        logger.warning("numeric_link result=limit ip=%s id=%s path=%s", ip, listing_id, path)
+    if not legacy_open():
+        logger.info("legacy_link result=closed kind=%s ip=%s path=%s", ref.kind, ip, path)
         return False
-    allowed = sent_by_bot(session, listing_id)
-    logger.info("numeric_link result=%s ip=%s id=%s path=%s", "ok" if allowed else "not_sent", ip, listing_id, path)
+    per_day = get_settings().numeric_link_daily_limit
+    if per_day <= 0 or not limiter.hit(_daily("legacy.link", per_day), ip).allowed:
+        logger.warning("legacy_link result=limit kind=%s ip=%s id=%s path=%s", ref.kind, ip, ref.id, path)
+        return False
+    allowed = ref.kind == "sqid" or sent_by_bot(session, ref.id)
+    logger.info(
+        "legacy_link result=%s kind=%s ip=%s id=%s path=%s", "ok" if allowed else "not_sent", ref.kind, ip, ref.id, path
+    )
     return allowed
 
 
-def allow_ids(numeric: list[int], ip: str) -> set[int]:
-    """Какие числовые id из `?ids=` пропустить: в пределах суточного потолка с IP."""
-    if not numeric or not strict():
-        return set(numeric)
+def allow_ids(refs: list[Ref], ip: str) -> list[int]:
+    """id из `?ids=` / импорта избранного: токены — все, старые — в окне и в пределах
+    суточного потолка с IP. Порядок и первое вхождение сохраняются."""
+    out: list[int] = []
+    seen: set[int] = set()
+    dropped = 0
+    legacy = 0
     per_day = get_settings().numeric_ids_daily_limit
-    if per_day <= 0:
-        return set(numeric)
-    policy = _daily("numeric.ids", per_day)
-    allowed = {value for value in numeric if limiter.hit(policy, ip).allowed}
-    dropped = len(numeric) - len(allowed)
-    log = logger.warning if dropped else logger.info
-    log("numeric_ids ip=%s count=%s dropped=%s", ip, len(numeric), dropped)
-    return allowed
+    is_open = legacy_open()
+    for ref in refs:
+        if ref.id in seen:
+            continue
+        if ref.legacy:
+            legacy += 1
+            if not is_open or per_day <= 0 or not limiter.hit(_daily("legacy.ids", per_day), ip).allowed:
+                dropped += 1
+                continue
+        seen.add(ref.id)
+        out.append(ref.id)
+    if legacy:
+        log = logger.warning if dropped else logger.info
+        log("legacy_ids ip=%s count=%s dropped=%s open=%s", ip, legacy, dropped, is_open)
+    return out

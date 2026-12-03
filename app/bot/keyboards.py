@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+from typing import Annotated, Any
 from urllib.parse import quote
 
 from aiogram.filters.callback_data import CallbackData
+from pydantic import BeforeValidator
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from app.bot.db import FilterDTO
+from app.services import public_ids
 from app.services.filter_presets import BASE_PRESET_CODE, presets
 from app.services.plans import PLANS
 
@@ -180,15 +183,43 @@ class RegionCB(CallbackData, prefix="region"):
     code: str  # код региона из regions.REGION_CHOICES или ALL_CARS_CODE («Все авто»)
 
 
-class BlockMenuCB(CallbackData, prefix="blkm"):
+def _listing_from_button(value: object) -> int:
+    """Объявление в кнопке → id. В кнопке — токен (`services/public_ids.py`): Telegram
+    отдаёт `callback_data` от клиента, а модифицированный клиент может прислать любое
+    значение — с числом так перебиралась бы база (фото и WhatsApp продавца через
+    «📷 Все фото»). Подделанный токен → 0 («кнопка устарела»). Число — кнопки,
+    отправленные до 03.12.2026: → −id, обработчик пустит его, только если бот
+    присылал это объявление этому человеку (`handlers._button_listing`)."""
+    if isinstance(value, int):
+        return value
+    text = str(value)
+    if text.isdigit():
+        return -int(text)
+    listing_id = public_ids.decode_token(text)
+    return listing_id if listing_id is not None else 0
+
+
+ButtonListing = Annotated[int, BeforeValidator(_listing_from_button)]
+
+
+class _ListingButton:
+    """Примесь к CallbackData: `listing_id` уходит в Telegram токеном, а не числом."""
+
+    def _encode_value(self, key: str, value: Any) -> str:
+        if key == "listing_id" and isinstance(value, int) and value > 0:
+            return public_ids.encode(value)
+        return super()._encode_value(key, value)  # type: ignore[misc]
+
+
+class BlockMenuCB(_ListingButton, CallbackData, prefix="blkm"):
     """Кнопка под карточкой: открыть меню «что именно не показывать»."""
 
-    listing_id: int
+    listing_id: ButtonListing
 
 
-class BlockCB(CallbackData, prefix="blk"):
+class BlockCB(_ListingButton, CallbackData, prefix="blk"):
     kind: str  # brand | model | city
-    listing_id: int
+    listing_id: ButtonListing
 
 
 class BlockDeleteCB(CallbackData, prefix="blkd"):
@@ -204,17 +235,17 @@ def block_menu_kb(listing_id: int) -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
-class HideCB(CallbackData, prefix="hide"):
+class HideCB(_ListingButton, CallbackData, prefix="hide"):
     """«🚫 Не то» под карточкой: одним тапом скрыть модель (нет модели — марку)."""
 
-    listing_id: int
+    listing_id: ButtonListing
 
 
-class UnhideCB(CallbackData, prefix="unhide"):
+class UnhideCB(_ListingButton, CallbackData, prefix="unhide"):
     """«↩️ Вернуть» после «Не то»: снять только что поставленный запрет."""
 
     block_id: int
-    listing_id: int
+    listing_id: ButtonListing
 
 
 class DigestCB(CallbackData, prefix="dg"):
@@ -287,10 +318,10 @@ def with_rows(markup: InlineKeyboardMarkup | None, rows: list) -> InlineKeyboard
     return InlineKeyboardMarkup(inline_keyboard=combined) if combined else None
 
 
-class PhotosCB(CallbackData, prefix="ph"):
+class PhotosCB(_ListingButton, CallbackData, prefix="ph"):
     """«📷 Все фото» под карточкой (план 31.10.2026, п. 2.4)."""
 
-    listing_id: int
+    listing_id: ButtonListing
 
 
 def card_kb(listing_id: int, url: str, *, photos: bool = False) -> InlineKeyboardMarkup:

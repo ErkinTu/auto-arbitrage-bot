@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.roles import current_viewer
@@ -18,7 +19,8 @@ from app.core.cache import cached_call
 from app.core.config import get_settings
 from app.core.ratelimit import client_ip
 from app.db.session import get_session
-from app.schemas import PublicDescription, PublicFeedCount, PublicFeedFacets, PublicFeedHistograms, PublicFeedPage, PublicListing, PublicListingDetail, PublicMedia
+from app.schemas import RefsResolveResult, PublicDescription, PublicFeedCount, PublicFeedFacets, PublicFeedHistograms, PublicFeedPage, PublicListing, PublicListingDetail, PublicMedia
+from app.models import Listing
 from app.services import numeric_links, public_ids
 from app.services.regions import REGION_LABELS
 from app.services.specs import SPEC_GROUPS, raw_values_for
@@ -60,26 +62,17 @@ def _int_list(raw: str | None, *, name: str, max_items: int = 20) -> list[int]:
 
 
 def listing_ref(
-    listing_id: Annotated[str, Path(max_length=24, description="публичный id (Sqids) или, пока, число")],
+    listing_id: Annotated[str, Path(max_length=24, description="токен объявления (поле `id` в ответах)")],
     request: Request,
     session: Session = Depends(get_session),
 ) -> int:
-    """id объявления из адреса: `/listings/Q041bg` (и старое `/listings/345153`).
+    """Объявление по токену (`/listings/k7Xq2pLm9Za`, `services/public_ids.py`).
 
-    Число — только для объявлений, отправленных ботом, и в пределах суточного
-    лимита с IP (задача 97, `services/numeric_links.py`); иначе 404, как у
-    несуществующего."""
+    Старые ссылки (Sqids, число) — только в окне перехода и в пределах лимита с IP
+    (`services/numeric_links.py`); иначе 404, как у несуществующего: не подсказываем,
+    что объявление есть."""
     ref = public_ids.resolve(session, listing_id)
-    if ref is None or (
-        ref.numeric
-        and not numeric_links.allow_link(
-            session,
-            ref.id,
-            client_ip(request.scope),
-            path=request.url.path,
-            force=request.headers.get("x-numeric-strict") == "1",
-        )
-    ):
+    if ref is None or not numeric_links.allow_link(session, ref, client_ip(request.scope), path=request.url.path):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Объявление не найдено")
     return ref.id
 
@@ -88,21 +81,14 @@ ListingRef = Annotated[int, Depends(listing_ref)]
 
 
 def _ref_list(session: Session, raw: str, *, name: str, max_items: int, ip: str) -> list[int]:
-    """Избранное: id через запятую — публичные или числовые вперемешку.
-
-    Числовые (старое избранное сайта, до перевода на публичный id) — в пределах
-    суточного потолка с IP; лишние молча выпадают (задача 97)."""
+    """Избранное: токены через запятую. Старые id (Sqids, число — избранное браузеров
+    до 03.12) — только в окне перехода и в пределах суточного потолка с IP; лишние и
+    непонятные молча выпадают: устаревший локальный список не должен ронять страницу."""
     parts = [part.strip() for part in raw.split(",") if part.strip()]
     if len(parts) > max_items:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"{name}: не больше {max_items}")
-    refs = public_ids.resolve_many(session, parts)
-    if any(ref is None for ref in refs):
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"{name}: неверный id")
-    unique = list(dict.fromkeys(ref.id for ref in refs if ref is not None))
-    by_public = {ref.id for ref in refs if ref is not None and not ref.numeric}
-    numeric = list(dict.fromkeys(ref.id for ref in refs if ref is not None and ref.numeric and ref.id not in by_public))
-    allowed = numeric_links.allow_ids(numeric, ip)
-    return [v for v in unique if v in by_public or v in allowed]
+    refs = [ref for ref in public_ids.resolve_many(session, parts) if ref is not None]
+    return numeric_links.allow_ids(refs, ip)
 
 
 def _str_list(raw: str | None, *, max_items: int = 20) -> list[str]:
@@ -193,17 +179,14 @@ def get_feed(
     sort: Sort = "fresh",
     limit: Annotated[int, Query(ge=1, le=100)] = 24,
     cursor: Annotated[str | None, Query(max_length=200)] = None,
-    near: Annotated[str | None, Query(max_length=24, description="sort=similar: id объявления-образца (публичный или число)")] = None,
+    near: Annotated[str | None, Query(max_length=24, description="sort=similar: токен объявления-образца")] = None,
     session: Session = Depends(get_session),
 ) -> dict:
     limit = min(limit, get_settings().public_feed_max_limit)
+    # Образец — только токен: старая ссылка или мусор в `near` — обычная лента «Свежие»,
+    # как у несуществующего объявления (не 422: ссылка из закладки не должна ломать ленту).
     near_ref = public_ids.resolve(session, near) if near else None
-    if near and near_ref is None:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "near: неверный id")
-    # Число в `near` — тот же перебор базы (задача 97): в строгом режиме образца нет —
-    # обычная лента «Свежие», как у несуществующего объявления. Не 422: сайт пропускает
-    # строку из цифр (бывает публичным id), старая ссылка с номером не должна ломать ленту.
-    near_id = near_ref.id if near_ref and not (near_ref.numeric and numeric_links.strict()) else None
+    near_id = near_ref.id if near_ref is not None and not near_ref.legacy else None
     try:
         return cached_call(
             "public.feed",
@@ -263,6 +246,36 @@ def get_best(
     session: Session = Depends(get_session),
 ) -> list[dict]:
     return cached_call("public.best", best_now, session, limit=limit)
+
+
+@router.get("/listings/resolve", response_model=RefsResolveResult)
+def resolve_refs(
+    refs: Annotated[str, Query(max_length=1300, description="старые ссылки через запятую, до 50")],
+    request: Request,
+    session: Session = Depends(get_session),
+) -> dict:
+    """Переезд избранного браузера (и старых id приложения) на токены: старая ссылка
+    (Sqids, число) → токен. Только в окне перехода и в пределах того же суточного
+    потолка старых id с IP, что у `?ids=` (`services/numeric_links.py`); токен
+    возвращается как есть. Число объявления в ответе не появляется."""
+    texts = list(dict.fromkeys(part.strip()[:24] for part in refs.split(",") if part.strip()))
+    if len(texts) > 50:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "refs: не больше 50")
+    ip = client_ip(request.scope)
+    # Решение — по каждой ссылке отдельно: токен и номер одной машины в одном запросе
+    # не должны пропускать номер при закрытом окне.
+    found = {
+        text: ref.id
+        for text, ref in zip(texts, public_ids.resolve_many(session, texts))
+        if ref is not None and numeric_links.allow_ids([ref], ip)
+    }
+    wanted = set(found.values())
+    existing = set(session.scalars(select(Listing.id).where(Listing.id.in_(wanted)))) if wanted else set()
+    return {
+        "tokens": {
+            text: public_ids.encode(found[text]) if found.get(text) in existing else None for text in texts
+        }
+    }
 
 
 @router.get("/listings", response_model=list[PublicListing])

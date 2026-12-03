@@ -845,8 +845,11 @@ async def block_menu_cb(query: CallbackQuery, callback_data: BlockMenuCB) -> Non
         with suppress(TelegramAPIError):
             await query.message.edit_reply_markup(reply_markup=None)
         return
+    listing_id = await _button_listing(query, callback_data.listing_id)
+    if listing_id is None:
+        return
 
-    options = await asyncio.to_thread(db.block_options, callback_data.listing_id)
+    options = await asyncio.to_thread(db.block_options, listing_id)
     if options is None:
         await query.answer("Объявление больше недоступно", show_alert=True)
         return
@@ -854,7 +857,7 @@ async def block_menu_cb(query: CallbackQuery, callback_data: BlockMenuCB) -> Non
     with suppress(TelegramAPIError):
         await query.message.edit_reply_markup(
             reply_markup=block_choice_kb(
-                callback_data.listing_id,
+                listing_id,
                 brand_name=options.brand_name,
                 model_name=options.model_name,
                 city=options.city,
@@ -864,11 +867,14 @@ async def block_menu_cb(query: CallbackQuery, callback_data: BlockMenuCB) -> Non
 
 @router.callback_query(BlockCB.filter())
 async def block_add_cb(query: CallbackQuery, callback_data: BlockCB) -> None:
+    listing_id = await _button_listing(query, callback_data.listing_id)
+    if listing_id is None:
+        return
     try:
         result = await asyncio.to_thread(
             db.add_block_from_listing,
             query.from_user.id,
-            callback_data.listing_id,
+            listing_id,
             callback_data.kind,
         )
     except LookupError:
@@ -898,11 +904,14 @@ async def hide_cb(query: CallbackQuery, callback_data: HideCB) -> None:
     Клавиатуру карточки заменяем на «↩️ Вернуть …» + прежнюю ссылку: подпись
     к фото edit_text не меняется, а кнопки — одинаково и у фото, и у текста.
     """
-    if not await _card_tap_allowed(query, "hide", callback_data.listing_id):
+    listing_id = await _button_listing(query, callback_data.listing_id)
+    if listing_id is None:
+        return
+    if not await _card_tap_allowed(query, "hide", listing_id):
         return
     try:
         result = await asyncio.to_thread(
-            db.hide_from_listing, query.from_user.id, callback_data.listing_id
+            db.hide_from_listing, query.from_user.id, listing_id
         )
     except LookupError:
         await query.answer("Отправьте /start, чтобы начать пользоваться ботом", show_alert=True)
@@ -923,13 +932,29 @@ async def hide_cb(query: CallbackQuery, callback_data: HideCB) -> None:
                 hidden_kb(
                     result.label,
                     result.block_id,
-                    callback_data.listing_id,
+                    listing_id,
                     markup_url(query.message.reply_markup),
                     photos=has_photos_button(query.message.reply_markup),
                 ),
                 more_rows(query.message.reply_markup),
             )
         )
+
+
+BUTTON_STALE_TEXT = "Кнопка устарела — откройте карточку из свежего сообщения."
+
+
+async def _button_listing(query: CallbackQuery, raw: int) -> int | None:
+    """id объявления из кнопки карточки (`keyboards.ButtonListing`): токен → id; число
+    из кнопок до 03.12 (пришло как −id) — только если бот присылал это объявление этому
+    человеку; подделка или устаревшее → None и ответ «кнопка устарела»."""
+    if raw > 0:
+        return raw
+    if raw < 0 and await asyncio.to_thread(db.was_sent_to, query.from_user.id, -raw):
+        return -raw
+    with suppress(TelegramAPIError):
+        await query.answer(BUTTON_STALE_TEXT, show_alert=True)
+    return None
 
 
 async def _card_tap_allowed(query: CallbackQuery, action: str, listing_id: int) -> bool:
@@ -947,7 +972,10 @@ async def _card_tap_allowed(query: CallbackQuery, action: str, listing_id: int) 
 @router.callback_query(UnhideCB.filter())
 async def unhide_cb(query: CallbackQuery, callback_data: UnhideCB) -> None:
     """«↩️ Вернуть»: снять запрет и вернуть карточке кнопки «Не то»/«Открыть»."""
-    if not await _card_tap_allowed(query, "unhide", callback_data.listing_id):
+    listing_id = await _button_listing(query, callback_data.listing_id)
+    if listing_id is None:
+        return
+    if not await _card_tap_allowed(query, "unhide", listing_id):
         return
     deleted = await asyncio.to_thread(db.delete_block, query.from_user.id, callback_data.block_id)
     await query.answer("Вернул в выдачу" if deleted else "Уже возвращено")
@@ -956,7 +984,7 @@ async def unhide_cb(query: CallbackQuery, callback_data: UnhideCB) -> None:
     with suppress(TelegramAPIError):
         await query.message.edit_reply_markup(
             reply_markup=with_rows(
-                card_kb(callback_data.listing_id, url, photos=had_photos)
+                card_kb(listing_id, url, photos=had_photos)
                 if url
                 else None,
                 more_rows(query.message.reply_markup),
@@ -981,7 +1009,9 @@ async def photos_cb(query: CallbackQuery, callback_data: PhotosCB) -> None:
     сразу, а давно не виденное (`BOT_PHOTOS_RECHECK_HOURS`) сначала проверяем
     на источнике — фото на CDN переживают объявление. Двойной тап гасит дебаунс.
     """
-    listing_id = callback_data.listing_id
+    listing_id = await _button_listing(query, callback_data.listing_id)
+    if listing_id is None:
+        return
     user_id = query.from_user.id
     if not photos.debounce(user_id, listing_id):
         await query.answer("Уже отправляю")

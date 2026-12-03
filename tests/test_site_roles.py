@@ -11,6 +11,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
+
+from app.services.public_ids import encode
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -212,7 +214,7 @@ def _listing_with_history(Factory) -> int:
 def test_price_history_only_for_subscribers_and_not_shared_cache(env) -> None:
     client, Factory = env
     listing_id = _listing_with_history(Factory)
-    url = f"/api/v1/public/listings/{listing_id}"
+    url = f"/api/v1/public/listings/{encode(listing_id)}"
     guest = client.get(url)
     assert guest.json()["price_history_locked"] is True and guest.json()["price_history"] == []
     # Ответ зависит от роли — только приватный кэш и Vary по куке.

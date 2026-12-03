@@ -34,7 +34,7 @@ def _limit(viewer: Viewer) -> int | None:
 
 
 def _ref(viewer: Viewer, listing_id: int) -> str:
-    return public_ids.encode(listing_id) or str(listing_id)
+    return public_ids.encode(listing_id)
 
 
 def _write_guard(viewer: Viewer) -> None:
@@ -47,8 +47,9 @@ def _write_guard(viewer: Viewer) -> None:
 
 
 def _resolve(session: Session, raw: str) -> int:
+    """Только токен: ♡ ставят на карточке, у которой уже есть токен."""
     ref = public_ids.resolve(session, raw)
-    if ref is None:
+    if ref is None or ref.legacy:
         raise HTTPException(status.HTTP_404_NOT_FOUND, {"code": "not_found", "message": "Объявление не найдено"})
     return ref.id
 
@@ -141,10 +142,8 @@ def import_favorites(
 
 def _import_refs(session: Session, raw: list[str], ip: str) -> tuple[list[int], int]:
     """id из localStorage → номера объявлений; непонятные и снятые из базы не валят
-    перенос (локальный список мог устареть), а считаются в `unknown`. Числовые —
-    в пределах суточного потолка с IP, как у `/public/listings?ids=` (задача 97)."""
-    refs = public_ids.resolve_many(session, raw)
-    numeric = [ref.id for ref in refs if ref is not None and ref.numeric]
-    allowed = numeric_links.allow_ids(list(dict.fromkeys(numeric)), ip)
-    out = [ref.id for ref in refs if ref is not None and (not ref.numeric or ref.id in allowed)]
+    перенос (локальный список мог устареть), а считаются в `unknown`. Старые (Sqids,
+    число) — в окне перехода и в пределах потолка с IP, как у `/public/listings?ids=`."""
+    refs = [ref for ref in public_ids.resolve_many(session, raw) if ref is not None]
+    out = numeric_links.allow_ids(refs, ip)
     return out, len(raw) - len(out)

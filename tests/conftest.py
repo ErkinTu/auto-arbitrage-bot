@@ -37,14 +37,14 @@ def _reset_api_limits():
 
 @pytest.fixture(autouse=True)
 def _pin_public_ids(monkeypatch):
-    """Публичный id и строгий режим чисел (задача 97) — не из локального `.env`:
-    с заданным там PUBLIC_ID_ALPHABET старые тесты по числовому id падали бы 404.
-    По умолчанию публичный id выключен (числа принимаются); включают его тесты
-    сами (`sqids_on` в test_public_feed.py)."""
+    """Токены объявлений — не из локального `.env`: фиксированный ключ, старые ссылки
+    (Sqids, числа) не принимаются. Окно старых ссылок открывают тесты сами
+    (`legacy_open` в test_public_feed.py). В тестах объявление по адресу — `tok(id)`."""
     from app.core.config import get_settings
 
+    monkeypatch.setattr(get_settings(), "listing_token_key", "test-listing-token-key")
     monkeypatch.setattr(get_settings(), "public_id_alphabet", "")
-    monkeypatch.setattr(get_settings(), "numeric_links_strict", True)
+    monkeypatch.setattr(get_settings(), "legacy_refs_until", None)
 
 
 @pytest.fixture()
