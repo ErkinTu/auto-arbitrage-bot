@@ -221,7 +221,7 @@ async def _site_login_prompt(message: Message, nonce: str) -> None:
         await message.answer(SITE_LOGIN_RESULT_TEXTS[prompt])
         return
     await message.answer(
-        site_login_prompt_text(prompt.device, prompt.created_at),
+        site_login_prompt_text(prompt.device, prompt.created_at, link=prompt.is_link, link_email=prompt.link_email),
         reply_markup=site_login_kb(prompt.request_id, prompt.options),
     )
 
@@ -233,7 +233,7 @@ async def cb_site_login(callback: CallbackQuery, callback_data: SiteLoginCB) -> 
         db.answer_site_login, callback_data.request_id, callback.from_user.id, callback_data.choice
     )
     if result == "denied" and callback_data.choice != "no":
-        text = "Код не совпал — вход отменён. Начните заново на сайте: «Войти через Telegram»."
+        text = "Код не совпал — отменено. Начните заново на сайте: «Войти через Telegram»."
     else:
         text = SITE_LOGIN_RESULT_TEXTS[result]
     await callback.answer()
@@ -244,10 +244,21 @@ async def cb_site_login(callback: CallbackQuery, callback_data: SiteLoginCB) -> 
             await callback.message.answer(text)
 
 
+async def _remember_shown(chat_id: int, notes: list) -> None:
+    """Запомнить карточки витрины ДО отправки: кнопки под ними (`_button_listing`)
+    работают только для показанного. Сбой учёта не мешает показать витрину —
+    кнопки под ней тогда ответят «кнопка устарела»."""
+    try:
+        await asyncio.to_thread(db.mark_shown, chat_id, [note.listing_id for note in notes])
+    except Exception:
+        logger.exception("failed to remember shown listings for chat %s", chat_id)
+
+
 async def _send_start_showcase(message: Message) -> bool:
     """Первая страница витрины (3 карточки) в /start; False — показать нечего.
 
-    Не пишется в sent_notifications — как и /best: это не рассылка. Первое
+    Не пишется в sent_notifications — как и /best: это не рассылка (показ — в
+    bot_shown_listings, для кнопок карточек). Первое
     место витрины — бывший «демо-лот». Ошибка витрины /start не ломает.
     """
     settings = get_settings()
@@ -263,6 +274,7 @@ async def _send_start_showcase(message: Message) -> bool:
     if not page:
         return False
     await message.answer(START_SHOWCASE_INTRO_TEXT)
+    await _remember_shown(message.chat.id, page)
     await send_notifications(
         message.bot,
         page,
@@ -945,13 +957,14 @@ BUTTON_STALE_TEXT = "Кнопка устарела — откройте карт
 
 
 async def _button_listing(query: CallbackQuery, raw: int) -> int | None:
-    """id объявления из кнопки карточки (`keyboards.ButtonListing`): токен → id; число
-    из кнопок до 03.12 (пришло как −id) — только если бот присылал это объявление этому
-    человеку; подделка или устаревшее → None и ответ «кнопка устарела»."""
-    if raw > 0:
-        return raw
-    if raw < 0 and await asyncio.to_thread(db.was_sent_to, query.from_user.id, -raw):
-        return -raw
+    """id объявления из кнопки карточки (`keyboards.ButtonListing`): токен → id, число из
+    кнопок до 03.12 приходит как −id. И то и другое — только если бот показывал это
+    объявление этому человеку (рассылка, превью фильтра, витрина — `db.was_sent_to`):
+    `callback_data` присылает клиент, и чужой токен (скопированный со страницы сайта)
+    иначе открывал бы фото и WhatsApp продавца. Иначе → None и «кнопка устарела»."""
+    listing_id = abs(raw)
+    if listing_id and await asyncio.to_thread(db.was_sent_to, query.from_user.id, listing_id):
+        return listing_id
     with suppress(TelegramAPIError):
         await query.answer(BUTTON_STALE_TEXT, show_alert=True)
     return None
@@ -1398,7 +1411,8 @@ def showcase_limit_text(minutes: int) -> str:
 async def _send_showcase_page(message: Message, *, offset: int, fresh: bool = False) -> None:
     """3 карточки витрины, под последней — «Показать ещё 3 лучших».
 
-    Не пишется в sent_notifications: это не рассылка, и показанная здесь машина
+    Не пишется в sent_notifications (показ — в bot_shown_listings, для кнопок
+    карточек): это не рассылка, и показанная здесь машина
     всё равно придёт по фильтру, если подходит. Показанное запоминается на 30 минут
     (`showcase.mark_seen`), чтобы превью фильтра и повторное «Лучшее сейчас» не
     повторяли те же машины; `fresh` — начать с первой непоказанной.
@@ -1412,6 +1426,7 @@ async def _send_showcase_page(message: Message, *, offset: int, fresh: bool = Fa
         return
     if offset == 0:
         await message.answer(SHOWCASE_INTRO_TEXT)
+    await _remember_shown(message.chat.id, page)
     await send_notifications(
         message.bot,
         page,

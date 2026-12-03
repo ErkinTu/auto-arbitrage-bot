@@ -187,14 +187,21 @@ def _upgrade_postgres_schema() -> None:
         "ALTER TABLE site_sessions ADD COLUMN IF NOT EXISTS access_expires_at TIMESTAMPTZ",
         "ALTER TABLE site_sessions ADD COLUMN IF NOT EXISTS prev_token_hash VARCHAR(64)",
         "ALTER TABLE site_sessions ADD COLUMN IF NOT EXISTS rotated_at TIMESTAMPTZ",
+        # Семейство refresh-токенов: использовано ли текущее поколение (повтор прошлого
+        # refresh допустим, только пока нет — ответ ротации мог потеряться).
+        "ALTER TABLE site_sessions ADD COLUMN IF NOT EXISTS token_used_at TIMESTAMPTZ",
         "CREATE UNIQUE INDEX IF NOT EXISTS ix_site_sessions_access_hash ON site_sessions (access_hash)",
         "CREATE INDEX IF NOT EXISTS ix_site_sessions_prev_token_hash ON site_sessions (prev_token_hash)",
         "ALTER TABLE site_login_requests ADD COLUMN IF NOT EXISTS link_user_id INTEGER REFERENCES bot_users(id) ON DELETE CASCADE",
         "ALTER TABLE site_login_requests ADD COLUMN IF NOT EXISTS client VARCHAR(8) NOT NULL DEFAULT 'web'",
-        # Группа «та же машина» (задача 98): nullable, заполняет часовой пересчёт пар
-        # (services/same_car.py) — бэкфилла нет, первая группировка через час после выката.
+        # Группа «та же машина» (задача 98): nullable, обе колонки пишет пересчёт пар
+        # (services/same_car.py). Отдельного бэкфилла нет: worker делает пересчёт сразу
+        # при старте (до статистики), вручную — `cli.py same-car-rebuild`. До него все
+        # объявления без группы — лента как до задачи 98. Индекс частичный: строк с
+        # группой — единицы процентов, нужен только поиск соседей по группе.
         "ALTER TABLE listings ADD COLUMN IF NOT EXISTS car_group_id INTEGER",
-        "CREATE INDEX IF NOT EXISTS ix_listings_car_group_id ON listings (car_group_id)",
+        "ALTER TABLE listings ADD COLUMN IF NOT EXISTS car_group_rank SMALLINT",
+        "CREATE INDEX IF NOT EXISTS ix_listings_car_group ON listings (car_group_id, car_group_rank) WHERE car_group_id IS NOT NULL",
     )
     for statement in statements:
         _apply(statement)

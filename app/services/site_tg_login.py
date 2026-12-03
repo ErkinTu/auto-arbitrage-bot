@@ -20,6 +20,10 @@
 Тот же поток для приложения (`client="app"` — опрос отдаёт пару токенов вместо
 cookie) и для привязки Telegram к вошедшему аккаунту (`link_user_id`: вошёл по
 почте → «Подключить Telegram» → аккаунты объединяются, `accounts.link_telegram`).
+При привязке бот показывает другой текст — «Привязать почту i***@… к вашему
+Telegram?» (`BotPrompt.link_email`): вход по этой почте откроет Telegram-аккаунт, и
+человек должен понимать, что подтверждает. Telegram админа привязать нельзя: запрос
+получает статус `forbidden`, бот отказывает, опрос сайта — 409 `admin_link_forbidden`.
 """
 
 from __future__ import annotations
@@ -67,10 +71,13 @@ class BotPrompt:
     device: str | None
     created_at: datetime
     options: list[str]
+    # Привязка: почта (маской) аккаунта, который будет влит в этот Telegram; None — вход.
+    link_email: str | None = None
+    is_link: bool = False
 
 
-ClaimResult = BotPrompt | Literal["unknown", "expired", "used"]
-AnswerResult = Literal["confirmed", "denied", "expired", "used"]
+ClaimResult = BotPrompt | Literal["unknown", "expired", "used", "admin_link"]
+AnswerResult = Literal["confirmed", "denied", "expired", "used", "admin_link"]
 PollStatus = Literal["pending", "confirmed", "denied", "expired"]
 
 
@@ -149,8 +156,25 @@ def claim(session: Session, nonce: str, telegram_id: int) -> ClaimResult:
     if row.status != "pending" or (row.claimed_telegram_id not in (None, telegram_id)):
         return "used"
     row.claimed_telegram_id = telegram_id
+    link_email: str | None = None
+    if row.link_user_id is not None:
+        user = session.scalar(select(BotUser).where(BotUser.telegram_id == telegram_id))
+        if user is not None and user.is_superuser:
+            row.status = "forbidden"
+            session.commit()
+            logger.warning("Привязка Telegram админа отклонена: telegram_id=%s", telegram_id)
+            return "admin_link"
+        email = accounts.email_of(session, row.link_user_id)
+        link_email = accounts.mask_email(email) if email else None
     session.commit()
-    return BotPrompt(request_id=row.id, device=row.device, created_at=_aware(row.created_at), options=_decoys(row.code))
+    return BotPrompt(
+        request_id=row.id,
+        device=row.device,
+        created_at=_aware(row.created_at),
+        options=_decoys(row.code),
+        link_email=link_email,
+        is_link=row.link_user_id is not None,
+    )
 
 
 def answer(session: Session, request_id: int, telegram_id: int, choice: str) -> AnswerResult:
@@ -164,6 +188,10 @@ def answer(session: Session, request_id: int, telegram_id: int, choice: str) -> 
     if row.status != "pending":
         return "used"
     user = session.scalar(select(BotUser).where(BotUser.telegram_id == telegram_id))
+    if row.link_user_id is not None and user is not None and user.is_superuser:
+        row.status = "forbidden"
+        session.commit()
+        return "admin_link"
     ok = choice == row.code and user is not None
     claimed = session.execute(
         update(SiteLoginRequest)
@@ -191,6 +219,8 @@ def poll(session: Session, poll_token: str, *, user_agent: str | None) -> tuple[
         return "expired", None
     if row.status == "denied":
         return "denied", None
+    if row.status == "forbidden":
+        raise accounts.AccountConflict(accounts.ADMIN_LINK_FORBIDDEN, accounts.ADMIN_LINK_FORBIDDEN_TEXT)
     if row.status == "pending":
         return ("expired", None) if _expired(row, _now()) else ("pending", None)
     if row.status != "confirmed":

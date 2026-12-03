@@ -182,3 +182,28 @@ def test_favorites_follow_account_merge(env) -> None:
     assert sorted(ids) == sorted([tok(1), tok(2)])
     with Factory() as s:
         assert set(s.scalars(select(UserFavorite.user_id)).all()) == {tg_id}
+
+
+def test_add_survives_duplicate_insert_race(env) -> None:
+    """Вторая вставка той же пары (гонка двух ♡) — без 500: ON CONFLICT DO NOTHING."""
+    from app.services import favorites
+
+    _, Factory, _ = env
+    with Factory() as s:
+        user = BotUser(telegram_id=110, access_status="revoked")
+        s.add(user)
+        s.commit()
+        row = {"user_id": user.id, "listing_id": 1, "added_at": _now(), "price_usd_at_add": None}
+        assert favorites._insert_ignore(s, [row]) == 1
+        assert favorites._insert_ignore(s, [row]) == 0
+        s.commit()
+        assert favorites.add(s, user.id, 1, limit=10) is False
+        assert favorites.count(s, user.id) == 1
+
+
+def test_import_repeats_are_not_unknown(env) -> None:
+    client, Factory, _ = env
+    _login_tg(client, Factory, 111)
+    res = client.post("/api/v1/me/favorites/import", json={"ids": [tok(1), tok(1), tok(2), tok(1), "zzz"]})
+    body = res.json()
+    assert body["added"] == 2 and body["unknown"] == 1 and body["already"] == 0

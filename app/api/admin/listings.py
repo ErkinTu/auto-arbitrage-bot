@@ -28,7 +28,7 @@ def listings_page(
     price_from: int | None = Query(default=None, ge=0),
     price_to: int | None = Query(default=None, ge=0),
     city: str | None = Query(default=None, max_length=80),
-    query: str | None = Query(default=None, alias="q", max_length=80),
+    query: str | None = Query(default=None, alias="q", max_length=200),
     sort: str = Query(default="fresh"),
     limit: int = Query(default=20, ge=1, le=MAX_LIMIT),
     offset: int = Query(default=0, ge=0),

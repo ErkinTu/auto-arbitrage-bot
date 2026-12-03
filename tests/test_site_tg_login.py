@@ -166,3 +166,43 @@ def test_secrets_are_hashed_and_nonce_not_a_source(env) -> None:
         row = s.scalar(select(SiteLoginRequest))
     assert nonce not in (row.nonce_hash, row.poll_hash) and body["poll_token"] != row.poll_hash
     assert parse_source(f"login_{nonce}") == "site_login"
+
+
+def test_link_prompt_text_differs_from_login() -> None:
+    """Привязка в боте не похожа на вход: называет почту и прямо предупреждает."""
+    from app.bot.messages import site_login_prompt_text
+
+    now = datetime.now(timezone.utc)
+    login = site_login_prompt_text("Chrome · Android", now)
+    link = site_login_prompt_text("Chrome · Android", now, link=True, link_email="i***@example.com")
+    assert "Вход на сайт" in login and "Привязать" not in login
+    assert link.startswith("🔗 Привязать почту i***@example.com к вашему Telegram?")
+    assert "входить в ваш аккаунт" in link and "не вы — не нажимайте" in link
+    assert "Вход на сайт" not in link
+
+
+def test_login_prompt_is_not_link(env) -> None:
+    client, Factory = env
+    _user(Factory, 950)
+    body, nonce = _start(client)
+    with Factory() as s:
+        prompt = site_tg_login.claim(s, nonce, 950)
+    assert prompt.is_link is False and prompt.link_email is None
+
+
+def test_admin_link_refused_at_answer_too(env) -> None:
+    """Флаг админа выставили между claim и ответом — привязка всё равно отказана."""
+    _, Factory = env
+    _user(Factory, 951)
+    with Factory() as s:
+        target = BotUser(telegram_id=None, is_active=False)
+        s.add(target)
+        s.commit()
+        site_tg_login.start_request(s, user_agent=None, link_user_id=target.id)
+        row = s.scalar(select(SiteLoginRequest))
+        s.execute(update(SiteLoginRequest).values(claimed_telegram_id=951))
+        s.execute(update(BotUser).where(BotUser.telegram_id == 951).values(is_superuser=True))
+        s.commit()
+        assert site_tg_login.answer(s, row.id, 951, row.code) == "admin_link"
+        s.refresh(row)
+        assert row.status == "forbidden"

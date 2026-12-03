@@ -1,11 +1,32 @@
 import logging
 from datetime import date
 from functools import lru_cache
+from typing import Any
+from urllib.parse import urlsplit
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
+
+# Минимальная длина ключа токенов объявлений на боевом окружении (символов).
+LISTING_TOKEN_KEY_MIN_LENGTH = 16
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
+# Зарезервированные под примеры и тесты имена (RFC 2606/6761) — боевыми не бывают.
+_RESERVED_SUFFIXES = (".localhost", ".test", ".example", ".invalid", ".example.com", ".example.net", ".example.org")
+_RESERVED_HOSTS = {"example", "example.com", "example.net", "example.org"}
+
+
+def _is_public_https(url: str) -> bool:
+    """https-адрес не на локальной машине и не тестовый домен — признак боевого окружения."""
+    try:
+        parts = urlsplit(url.strip())
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return False
+    if parts.scheme != "https" or not host or host in _LOCAL_HOSTS or host in _RESERVED_HOSTS:
+        return False
+    return not host.endswith(_RESERVED_SUFFIXES)
 
 
 class Settings(BaseSettings):
@@ -146,13 +167,20 @@ class Settings(BaseSettings):
     smtp_ssl: bool = False
     smtp_timeout_seconds: float = 15.0
     email_code_ttl_minutes: int = 10
+    # Неверных попыток на «окно» активных кодов адреса (не на каждый код): исчерпали —
+    # гаснут все активные коды адреса; новый код открывает новое окно.
     email_code_max_attempts: int = 5
-    # Повтор письма на тот же адрес — не раньше чем через N секунд; потолки — на
-    # адрес и на IP, в часе и в сутках. Считаются по `auth_codes` в базе, а не в
-    # памяти процесса: переживают рестарт и годятся для нескольких воркеров.
+    # Сколько последних неиспользованных кодов адреса действуют одновременно (письма
+    # приходят с задержкой — человек мог ввести код из предыдущего).
+    email_active_codes: int = 3
+    # Повтор письма на тот же адрес — не раньше чем через N секунд; потолки в сутках:
+    # на пару (адрес, IP), общий на адрес (чужие запросы с других IP не должны запереть
+    # владельцу вход его же адресом) и на IP. У `purpose=link` счётчики отдельные от
+    # login. Считаются по `auth_codes` в базе, а не в памяти процесса: переживают
+    # рестарт и годятся для нескольких воркеров.
     email_resend_seconds: int = 60
-    email_sends_per_hour: int = 5
-    email_sends_per_day: int = 10
+    email_pair_sends_per_day: int = 5
+    email_sends_per_day: int = 30
     email_ip_sends_per_hour: int = 10
     email_ip_sends_per_day: int = 30
     # Фильтры уведомлений с сайта (`api/me_filters.py`): пауза между изменениями
@@ -325,8 +353,9 @@ class Settings(BaseSettings):
     seller_phone_hash_key: str = ""
     # Токен объявления (03.12.2026, services/public_ids.py): единственный id объявления
     # наружу — сайт, API, приложение, кнопки бота. Ключ шифрования id — СЕКРЕТ, НЕ
-    # МЕНЯТЬ после запуска (все выданные ссылки перестанут открываться). Пусто — ключ
-    # разработки с предупреждением в логе; на проде задать (openssl rand -hex 32).
+    # МЕНЯТЬ после запуска (все выданные ссылки перестанут открываться). Боевое окружение
+    # (`is_production`) без ключа или с ключом короче 16 символов не стартует; локально
+    # пусто — ключ разработки с предупреждением в логе (openssl rand -base64 32).
     listing_token_key: str = ""
     # Старые ссылки (services/numeric_links.py): алфавит Sqids, по которому сайт
     # выдавал ссылки 18.11–03.12 (только чтобы их узнавать), и последний день, когда
@@ -544,6 +573,48 @@ class Settings(BaseSettings):
     # вслепую, треть — живые. 3000 карточек ≈ 80 мин через прокси, ~25 МБ трафика.
     lalafo_validate_after_days: int = 3
     lalafo_validate_max_per_run: int = 3000
+
+    @model_validator(mode="before")
+    @classmethod
+    def _empty_env_is_unset(cls, data: Any) -> Any:
+        """Пустая переменная (`LEGACY_REFS_UNTIL=`) у нестроковых полей = не задана.
+
+        pydantic не превращает '' в None/дату/число и роняет `get_settings()` — а в
+        `.env.example` такие строки стоят пустыми. Optional-поле получает None,
+        остальные (int/float/bool/date) — значение по умолчанию. Строки не трогаем:
+        пустая строка у них — законное значение («выключено»)."""
+        if not isinstance(data, dict):
+            return data
+        cleaned = dict(data)
+        for name, value in data.items():
+            if not (isinstance(value, str) and value.strip() == ""):
+                continue
+            field = cls.model_fields.get(name) or cls.model_fields.get(str(name).lower())
+            if field is None or field.annotation is str:
+                continue
+            del cleaned[name]
+        return cleaned
+
+    @model_validator(mode="after")
+    def _require_listing_token_key_in_production(self) -> "Settings":
+        """Без ключа токены объявлений считаются ключом разработки из открытого кода —
+        любой расшифрует токен в id и переберёт базу. На боевом окружении падаем на
+        старте (все сервисы читают настройки при запуске), а не молча."""
+        key = self.listing_token_key.strip()
+        if self.is_production and len(key) < LISTING_TOKEN_KEY_MIN_LENGTH:
+            raise ValueError(
+                "LISTING_TOKEN_KEY пуст или короче "
+                f"{LISTING_TOKEN_KEY_MIN_LENGTH} символов на боевом окружении "
+                "(SITE_URL/PUBLIC_BASE_URL/ADMIN_PANEL_URL — https не localhost). "
+                "Сгенерировать: openssl rand -base64 32; после запуска НЕ МЕНЯТЬ."
+            )
+        return self
+
+    @property
+    def is_production(self) -> bool:
+        """Боевое окружение: хотя бы один публичный адрес — https и не localhost.
+        Локально (пусто, http://localhost) и в тестах — нет."""
+        return any(_is_public_https(url) for url in (self.site_url, self.public_base_url, self.admin_panel_url))
 
     @model_validator(mode="after")
     def _warn_if_lag_eats_the_lookback_window(self) -> "Settings":

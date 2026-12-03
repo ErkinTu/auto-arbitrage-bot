@@ -86,7 +86,10 @@ def extend_paid_access(
     user.subscription_expires_at = next_expiry(user.subscription_expires_at, now, days)
     user.access_status = "subscriber"
     user.renewal_reminded_at = None
-    user.is_active = True
+    # «Чат жив» — только у аккаунта с Telegram: аккаунт по почте (задача 87) боту
+    # и worker не виден, пока не подключит Telegram.
+    if user.telegram_id is not None:
+        user.is_active = True
     return user.subscription_expires_at
 
 

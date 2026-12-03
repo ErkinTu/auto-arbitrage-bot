@@ -41,12 +41,15 @@ from app.services.public_feed import (
     feed_page,
     listing_detail,
     listings_by_ids,
+    resolve_model_ids,
     similar_listings,
 )
 
 router = APIRouter(prefix="/api/v1/public", tags=["public"])
 
 _FUELS = {"petrol", "petrol_gas", "hybrid", "electric", "diesel"}
+_MAX_ID = 2**31 - 1  # INTEGER в Postgres
+_MAX_MODELS = 50  # model_ids вместе со старым model_id
 
 
 def _int_list(raw: str | None, *, name: str, max_items: int = 20) -> list[int]:
@@ -56,6 +59,9 @@ def _int_list(raw: str | None, *, name: str, max_items: int = 20) -> list[int]:
         values = [int(part) for part in raw.split(",") if part.strip()]
     except ValueError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"{name}: ожидаются числа") from exc
+    # Вне INTEGER Postgres запрос упал бы 500-й (ревью 03.12), ноль и минус — мусор.
+    if any(not 1 <= value <= _MAX_ID for value in values):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"{name}: числа от 1 до {_MAX_ID}")
     if len(values) > max_items:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"{name}: не больше {max_items}")
     return values
@@ -99,7 +105,7 @@ def _str_list(raw: str | None, *, max_items: int = 20) -> list[str]:
 def feed_filter(
     brand_ids: Annotated[str | None, Query(max_length=200, description="через запятую")] = None,
     model_ids: Annotated[str | None, Query(max_length=400, description="модели через запятую (задача 101); у марки с отмеченными моделями — только они")] = None,
-    model_id: Annotated[int | None, Query(ge=1, description="одна модель — старые ссылки; то же, что model_ids")] = None,
+    model_id: Annotated[int | None, Query(ge=1, le=_MAX_ID, description="одна модель — старые ссылки; то же, что model_ids")] = None,
     cities: Annotated[str | None, Query(max_length=300, description="через запятую")] = None,
     source: Annotated[str | None, Query(pattern="^(mashina|lalafo)$")] = None,
     price_from: Annotated[int | None, Query(ge=0, le=10_000_000)] = None,
@@ -147,9 +153,14 @@ def feed_filter(
     if regions:
         cities_map = cached_call("public.feed_cities", feed_cities, session)
         region_cities = cities_for_regions(cities_map, regions)
+    brands = sorted(set(_int_list(brand_ids, name="brand_ids")))
+    models = set(_int_list(model_ids, name="model_ids", max_items=_MAX_MODELS)) | ({model_id} if model_id else set())
+    if len(models) > _MAX_MODELS:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"model_ids: не больше {_MAX_MODELS}")
     return FeedFilter(
-        brand_ids=sorted(set(_int_list(brand_ids, name="brand_ids"))),
-        model_ids=sorted(set(_int_list(model_ids, name="model_ids", max_items=50)) | ({model_id} if model_id else set())),
+        brand_ids=brands,
+        # При заданных марках — только их существующие модели (чужая модель не сужает выдачу).
+        model_ids=resolve_model_ids(session, brands, sorted(models)),
         cities=_str_list(cities),
         source=source,
         price_from=price_from,

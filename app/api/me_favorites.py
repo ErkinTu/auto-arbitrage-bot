@@ -1,8 +1,10 @@
 """Избранное аккаунта: `/api/v1/me/favorites` (задача 88, `services/favorites.py`).
 
 Для вошедших (сайт — cookie, приложение — Bearer). Гость держит избранное в
-браузере и ходит в `/public/listings?ids=` как раньше. id объявления — публичный
-(Sqids) или, пока, число — как во всём публичном API.
+браузере и ходит в `/public/listings?ids=` как раньше. id объявления — токен
+(`services/public_ids.py`): ♡ ставят и снимают только по токену; в переносе из
+localStorage старые ссылки (Sqids, числа) принимаются до `LEGACY_REFS_UNTIL` и в
+пределах потолка с IP (`services/numeric_links.py`).
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ router = APIRouter(prefix="/api/v1/me/favorites", tags=["me"])
 _can = require_capability("favorites")
 # Записей в минуту на аккаунт: с запасом на быстрые нажатия ♡, но не скрипт.
 _WRITE_POLICY = Policy("favorites_write", per_minute=60, burst=60)
-ListingRefPath = Annotated[str, Path(max_length=24, description="публичный id (Sqids) или, пока, число")]
+ListingRefPath = Annotated[str, Path(max_length=24, description="токен объявления")]
 
 
 def _limit(viewer: Viewer) -> int | None:
@@ -143,7 +145,9 @@ def import_favorites(
 def _import_refs(session: Session, raw: list[str], ip: str) -> tuple[list[int], int]:
     """id из localStorage → номера объявлений; непонятные и снятые из базы не валят
     перенос (локальный список мог устареть), а считаются в `unknown`. Старые (Sqids,
-    число) — в окне перехода и в пределах потолка с IP, как у `/public/listings?ids=`."""
+    число) — в окне перехода и в пределах потолка с IP, как у `/public/listings?ids=`.
+    Повторы в запросе — не `unknown`: считаем по уникальным строкам."""
+    raw = list(dict.fromkeys(raw))
     refs = [ref for ref in public_ids.resolve_many(session, raw) if ref is not None]
     out = numeric_links.allow_ids(refs, ip)
     return out, len(raw) - len(out)

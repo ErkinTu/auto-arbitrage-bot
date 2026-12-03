@@ -1188,3 +1188,42 @@ def test_brands_with_their_models(client) -> None:
     assert found(model_ids=f"{ids['camry']},{ids['rx']}") == {tok(camry.id), tok(rx.id)}
     hist = http.get("/api/v1/public/feed/histograms", params=one).json()
     assert sum(hist["price"]["counts"]) == 3
+
+
+def test_model_ids_validation_and_foreign_models(client) -> None:
+    from app.models import CarModel
+
+    http, Factory, ids = client
+    with Factory() as s:
+        nx = CarModel(brand_id=ids["lexus"], name="NX")
+        s.add(nx)
+        s.commit()
+        camry = _listing(s, ids)
+        rx = _listing(s, ids, brand_id=ids["lexus"], car_model_id=ids["rx"])
+        nx_id = nx.id
+
+    def get(**params):
+        return http.get("/api/v1/public/feed", params={"limit": 48, **params})
+
+    def found(**params) -> set[str]:
+        return {i["id"] for i in get(**params).json()["items"]}
+
+    # Мусор, ноль и числа вне INTEGER — 422, а не 500.
+    for bad in ("abc", "0", "-3", str(2**31), "99999999999999999999"):
+        assert get(model_ids=bad).status_code == 422, bad
+        assert get(brand_ids=bad).status_code == 422, bad
+    assert get(model_id=2**31).status_code == 422
+    # Больше 50 моделей (вместе со старым model_id) — 422.
+    assert get(model_ids=",".join(str(n) for n in range(1, 51))).status_code == 200
+    assert get(model_ids=",".join(str(n) for n in range(1, 51)), model_id=999).status_code == 422
+    assert get(model_ids=",".join(str(n) for n in range(1, 52))).status_code == 422
+    # Модель Lexus при выбранной только Toyota — отбрасывается: Toyota целиком.
+    assert found(brand_ids=str(ids["toyota"]), model_ids=str(ids["rx"])) == {tok(camry.id)}
+    # Несуществующая модель при марках — тоже отброшена.
+    assert found(brand_ids=str(ids["toyota"]), model_ids="777777") == {tok(camry.id)}
+    # Toyota целиком (её модель чужая) + Lexus только NX — RX не попадает.
+    both = {"brand_ids": f"{ids['toyota']},{ids['lexus']}", "model_ids": str(nx_id)}
+    assert found(**both) == {tok(camry.id)}
+    assert found(brand_ids=f"{ids['toyota']},{ids['lexus']}", model_ids=str(ids["rx"])) == {tok(camry.id), tok(rx.id)}
+    # Без марок — как раньше: несуществующая модель — пустая выдача.
+    assert found(model_ids="777777") == set()

@@ -19,7 +19,8 @@ log(медианы) по году с весом числа объявлений,
 
 Снятые (уровень 3): последняя цена перед снятием, без поправки на изменение
 рынка (индекса цен ещё нет — задача 32 плана 18.11). Снятое ≠ проданное. Повторы
-одной машины («Вероятно, та же машина», `listing_same_car`) берутся один раз.
+одной машины (группы «та же машина», `listings.car_group_id`) берутся один раз — и среди
+снятых, и в продаже.
 """
 
 from __future__ import annotations
@@ -32,8 +33,9 @@ from statistics import median
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Listing, ListingSameCar
+from app.models import Listing
 from app.services.analytics import MILEAGE_WINDOW_KM, WINDOW_NEARBY, select_by_mileage
+from app.services.stats import one_per_car_rows
 
 ARCHIVE_DAYS = 120
 YEAR_SPAN = 1  # уровень 2: год ±1
@@ -119,24 +121,11 @@ def year_step(listings: list[Listing], year: int) -> tuple[float, str]:
     return max(0.0, min(step, MAX_YEAR_STEP)), "data"
 
 
-def _dedupe_archive(session: Session, archive: list[Listing], active_ids: set[int]) -> list[Listing]:
-    """Снятые повторы одной машины — один раз; и не дублируем то, что ещё в продаже."""
-    if not archive:
-        return []
-    ids = [item.id for item in archive]
-    pairs: dict[int, set[int]] = {}
-    for left, right in session.execute(
-        select(ListingSameCar.listing_id, ListingSameCar.other_id).where(ListingSameCar.listing_id.in_(ids))
-    ).all():
-        pairs.setdefault(left, set()).add(right)
-    taken: set[int] = set(active_ids)
-    result: list[Listing] = []
-    for item in archive:  # свежеснятые первыми
-        if pairs.get(item.id, set()) & taken:
-            continue
-        taken.add(item.id)
-        result.append(item)
-    return result
+def _dedupe_archive(archive: list[Listing], active: list[Listing]) -> list[Listing]:
+    """Снятые копии одной машины — один раз, и не дублируем то, что ещё в продаже: по
+    группам «та же машина» (`listings.car_group_id`, задача 98)."""
+    on_sale = {item.car_group_id for item in active if item.car_group_id is not None}
+    return one_per_car_rows([item for item in archive if item.car_group_id is None or item.car_group_id not in on_sale])
 
 
 def _level(level: int, points: list[_Point], mileage_km: int | None, extra: dict) -> dict:
@@ -190,8 +179,11 @@ def estimate_levels(
     """Все три уровня. Кому что показать — решает ручка (по роли). `fuel` — тип
     топлива (как у основной оценки): сужает все уровни, шаг года считается по нему же."""
     now = now or datetime.now(timezone.utc)
-    wide = _cohort(
-        session, brand_id=brand_id, model_id=model_id, years=(year - SLOPE_SPAN, year + SLOPE_SPAN), active=True, fuel=fuel
+    # Копии одной машины в продаже — одна (задача 98): лучшая по рангу среди попавших.
+    wide = one_per_car_rows(
+        _cohort(
+            session, brand_id=brand_id, model_id=model_id, years=(year - SLOPE_SPAN, year + SLOPE_SPAN), active=True, fuel=fuel
+        )
     )
     step, step_source = year_step(wide, year)
 
@@ -210,8 +202,7 @@ def estimate_levels(
         since=now - timedelta(days=ARCHIVE_DAYS),
         fuel=fuel,
     )
-    active_ids = {item.id for item in wide if abs(item.year - year) <= YEAR_SPAN}
-    archived = [point(item, archived=True) for item in _dedupe_archive(session, archive, active_ids)]
+    archived = [point(item, archived=True) for item in _dedupe_archive(archive, wide)]
 
     step_info = {"year_step_percent": round(step * 100, 1), "year_step_source": step_source}
     return [

@@ -14,6 +14,7 @@ from sqlalchemy import (
     Index,
     Integer,
     Numeric,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -124,6 +125,11 @@ class Listing(Base, TimestampMixin):
         UniqueConstraint("source_id", "external_id", name="uq_listing_source_external"),
         Index("ix_listing_similarity", "brand_id", "car_model_id", "generation_id", "year"),
         Index("ix_listing_active_price", "is_active", "current_price_usd"),
+        # Соседи по группе «та же машина» (`same_car.one_per_car`); строк с группой — единицы %.
+        Index(
+            "ix_listings_car_group", "car_group_id", "car_group_rank",
+            postgresql_where=text("car_group_id IS NOT NULL"), sqlite_where=text("car_group_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -179,10 +185,12 @@ class Listing(Base, TimestampMixin):
     # не проверялось (мелкая когорта, зарубежное, давно не видели). Лента прячет True.
     price_suspect: Mapped[bool | None] = mapped_column(Boolean)
     # Группа «та же машина» (задача 98, services/same_car.py): у всех копий одной машины —
-    # id представителя (копия, где данных больше). NULL — копий нет. Лента, «Лучшее»,
-    # счётчики и средняя цена берут только представителя (`same_car.one_per_car`);
+    # наименьший id группы; `car_group_rank` — порядок копии (0 — лучшая). NULL — копий нет
+    # (или группа больше `same_car.MAX_GROUP_SIZE`). Лента, «Лучшее», счётчики и средняя
+    # цена показывают лучшую копию СРЕДИ ПРОШЕДШИХ условия выборки (`same_car.one_per_car`);
     # копии открываются по ссылке и видны блоком «та же машина» на странице авто.
-    car_group_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    car_group_id: Mapped[int | None] = mapped_column(Integer)
+    car_group_rank: Mapped[int | None] = mapped_column(SmallInteger)
     # Признак номера: HMAC-SHA256 цифр (services/phones.py). Не стирается при
     # снятии, ставится сам при записи номера (слушатель внизу файла).
     seller_phone_hash: Mapped[str | None] = mapped_column(String(64), index=True)
@@ -548,7 +556,12 @@ class UserIdentity(Base):
     """
 
     __tablename__ = "user_identities"
-    __table_args__ = (UniqueConstraint("kind", "value", name="uq_user_identity_kind_value"),)
+    # Один адрес — один аккаунт; один способ каждого вида на аккаунт (одна почта):
+    # инвариант держит база, а не только код слияния (`accounts.attach_email`).
+    __table_args__ = (
+        UniqueConstraint("kind", "value", name="uq_user_identity_kind_value"),
+        UniqueConstraint("user_id", "kind", name="uq_user_identity_user_kind"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("bot_users.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -582,9 +595,10 @@ class UserFavorite(Base):
 class AuthCode(Base):
     """Код входа из письма (6 цифр) и ссылка из того же письма (задача 87, `services/email_login.py`).
 
-    В базе — только хэши. Код живёт `EMAIL_CODE_TTL_MINUTES`, даёт
-    `EMAIL_CODE_MAX_ATTEMPTS` попыток; новое письмо гасит прежний код того же
-    адреса. Строки — заодно журнал для лимитов на адрес и IP (IP — только sha256).
+    В базе — только хэши: код и IP — HMAC с серверным ключом, ссылка — sha256. Код живёт
+    `EMAIL_CODE_TTL_MINUTES`; действуют `EMAIL_ACTIVE_CODES` последних кодов адреса,
+    `attempts` самого нового — счётчик окна попыток (`EMAIL_CODE_MAX_ATTEMPTS` на все
+    действующие коды). Строки — заодно журнал для лимитов на адрес, пару и IP.
     """
 
     __tablename__ = "auth_codes"
@@ -643,6 +657,10 @@ class SiteSession(Base):
     access_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     prev_token_hash: Mapped[str | None] = mapped_column(String(64), index=True)
     rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Только app: когда текущее поколение токенов впервые использовано (запрос с новым
+    # access или refresh по новому refresh). NULL после ротации = ответ мог потеряться:
+    # повтор прошлого refresh ещё допустим (`site_auth.refresh_app_tokens`).
+    token_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 class UserEvent(Base):
     """Лог событий воронки: старт → триал → оплата.
@@ -983,6 +1001,26 @@ class BestPin(Base):
 
     listing_id: Mapped[int] = mapped_column(Integer, primary_key=True)
     last_top_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+
+
+class BotShownListing(Base):
+    """Карточки, которые бот показал человеку не рассылкой (03.12.2026): витрина `/best`,
+    её первые 3 в `/start`. Нужна кнопкам карточек (`handlers._button_listing`):
+    «📷 Все фото», «Не то» работают, только если бот показывал это объявление этому
+    человеку — пуши и превью фильтра для этого уже лежат в `sent_notifications`.
+
+    Отдельная таблица, а не строки `sent_notifications`: та значит «прислано
+    рассылкой» — по ней matching не шлёт машину повторно, считаются итоги триала,
+    счётчики фильтров и «цена снижена»; показ в витрине не должен это менять. Одна
+    строка на пару (upsert обновляет `shown_at`), старше 90 дней чистит worker."""
+
+    __tablename__ = "bot_shown_listings"
+
+    telegram_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    listing_id: Mapped[int] = mapped_column(
+        ForeignKey("listings.id", ondelete="CASCADE"), primary_key=True
+    )
+    shown_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
 
 
 @event.listens_for(Listing.seller_phone, "set")

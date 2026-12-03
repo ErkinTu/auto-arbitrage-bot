@@ -60,7 +60,10 @@ def start_trial(
     now = now or _utcnow()
     user.trial_started_at = now
     user.trial_expires_at = now + timedelta(days=days)
-    user.is_active = True
+    # «Чат жив» — только у аккаунта с Telegram: аккаунт по почте (задача 87) боту
+    # и worker не виден, пока не подключит Telegram.
+    if user.telegram_id is not None:
+        user.is_active = True
     # Член группы остаётся суперюзером: его доступ шире и от триала не зависит.
     # Платный подписчик тоже не понижается — статус пересчитает resolve_access.
     if user.access_status not in ("member", "subscriber"):

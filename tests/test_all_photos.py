@@ -899,3 +899,11 @@ def test_album_does_not_retry_foreign_errors() -> None:
     with pytest.raises(TelegramBadRequest):
         asyncio.run(handlers._send_album(message, ALBUM, reply_to=1))
     assert len(message.attempts) == 1
+
+
+@pytest.fixture(autouse=True)
+def _cards_were_shown(monkeypatch):
+    """Кнопки карточек работают только для показанного человеку (03.12.2026,
+    `handlers._button_listing`); здесь проверяется не это — считаем показанным.
+    Сама проверка — tests/test_listing_tokens_bot.py."""
+    monkeypatch.setattr(botdb, "was_sent_to", lambda telegram_id, listing_id: True)

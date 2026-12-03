@@ -11,6 +11,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
+import pytest
 from aiogram.methods import SendPhoto
 from aiogram.types import Message
 from sqlalchemy import create_engine, select
@@ -685,3 +686,11 @@ def test_start_with_site_login_link_asks_for_code_without_onboarding(monkeypatch
     assert "Chrome · Android" in text
     buttons = [b.callback_data for row in markup.inline_keyboard for b in row]
     assert [SiteLoginCB.unpack(b).choice for b in buttons] == ["12", "47", "83", "no"]
+
+
+@pytest.fixture(autouse=True)
+def _cards_were_shown(monkeypatch):
+    """Кнопки карточек работают только для показанного человеку (03.12.2026,
+    `handlers._button_listing`); здесь проверяется не это — считаем показанным.
+    Сама проверка — tests/test_listing_tokens_bot.py."""
+    monkeypatch.setattr(botdb, "was_sent_to", lambda telegram_id, listing_id: True)

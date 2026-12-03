@@ -165,7 +165,7 @@ def exchange(
     response: Response,
     session: Session = Depends(get_session),
 ) -> dict:
-    client = request.client.host if request.client else "unknown"
+    client = client_ip(request.scope)
     if too_many_attempts(client):
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Слишком много попыток входа")
     try:

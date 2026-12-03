@@ -34,6 +34,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models import Brand, CarModel, DailyMarketStat, Listing, Source
+from app.services.same_car import one_per_car
 from app.services.sources import MASHINA
 from app.services.vehicle_summary import _price_distribution
 
@@ -78,15 +79,19 @@ def intake_by_day(session: Session, *, days: int = INTAKE_DAYS) -> list[dict]:
     return points
 
 
+def _market_rows(L=Listing) -> list:
+    return [L.is_active.is_(True), L.analytics_eligible.is_(True), L.current_price_usd.is_not(None)]
+
+
 def price_distribution(session: Session, *, brand_id: int | None = None) -> dict:
-    conditions = [
-        Listing.is_active.is_(True),
-        Listing.analytics_eligible.is_(True),
-        Listing.current_price_usd.is_not(None),
+    def sample_of(L) -> list:
+        return [*_market_rows(L), *([L.brand_id == brand_id] if brand_id is not None else [])]
+
+    # Копии одной машины — одна цена (задача 98): лучшая копия группы среди годных.
+    prices = [
+        float(p)
+        for p in session.scalars(select(Listing.current_price_usd).where(*sample_of(Listing), one_per_car(sample_of)))
     ]
-    if brand_id is not None:
-        conditions.append(Listing.brand_id == brand_id)
-    prices = [float(p) for p in session.scalars(select(Listing.current_price_usd).where(*conditions))]
     # Рынок большой (~100 тыс. цен) — корзин больше, чем у оценки одной модели.
     result = _price_distribution(prices, max_bins=24)
     result["median_usd"] = round(median(prices), 2) if prices else None
@@ -192,10 +197,9 @@ def top_models(session: Session, *, limit: int = TOP_MODELS) -> list[dict]:
     week_ago = datetime.now(timezone.utc) - timedelta(days=7)
     rows = session.execute(
         select(Listing.car_model_id, Listing.current_price_usd, Listing.year, Listing.mileage_km, Listing.first_seen_at).where(
-            Listing.is_active.is_(True),
-            Listing.analytics_eligible.is_(True),
-            Listing.current_price_usd.is_not(None),
+            *_market_rows(),
             Listing.car_model_id.is_not(None),
+            one_per_car(_market_rows),  # копии одной машины — одна (задача 98)
         )
     ).all()
     groups: dict[int, dict[str, list]] = defaultdict(lambda: {"p": [], "y": [], "km": [], "new": [0]})

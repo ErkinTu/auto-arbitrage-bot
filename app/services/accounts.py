@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from collections.abc import Callable
 from datetime import datetime, timezone
 
@@ -30,7 +31,16 @@ from app.services.events import EVENT_ACCOUNT_LINKED, EVENT_ACCOUNT_UNLINKED, lo
 logger = logging.getLogger(__name__)
 
 KIND_EMAIL = "email"
-_EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}$")
+# Локальная часть: без пробелов, `@` и `,;<>"()[]\` (их не бывает в реальных
+# адресах, зато ими собирают «два адреса в одном» для SMTP и заголовков); без точки
+# в начале/конце и двух точек подряд. Домен — уже в ASCII (IDNA/punycode).
+_LOCAL_RE = re.compile(r'^(?!\.)(?!.*\.\.)[^@\s,;<>"()\[\]\\]{1,64}(?<!\.)$')
+_DOMAIN_RE = re.compile(
+    r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$"
+)
+
+ADMIN_LINK_FORBIDDEN = "admin_link_forbidden"
+ADMIN_LINK_FORBIDDEN_TEXT = "Telegram администратора нельзя привязать к другому аккаунту."
 
 # Перенос личных данных при слиянии: (session, from_user_id, to_user_id) -> None.
 # Модули с данными аккаунта (избранное и т. п.) регистрируют здесь свой перенос.
@@ -52,13 +62,23 @@ def _now() -> datetime:
 
 
 def normalize_email(raw: str | None) -> str | None:
-    """Почта для хранения и поиска: без пробелов, в нижнем регистре. None — не похожа на почту."""
+    """Почта для хранения и поиска: без пробелов по краям, Unicode NFC, домен в
+    punycode (IDNA), всё в нижнем регистре. None — не похожа на почту."""
     if not raw:
         return None
-    value = raw.strip().lower()
-    if len(value) > 254 or not _EMAIL_RE.match(value):
+    value = unicodedata.normalize("NFC", raw.strip())
+    if len(value) > 254 or value.count("@") != 1:
         return None
-    return value
+    local, _, domain = value.partition("@")
+    try:
+        domain = domain.rstrip(".").encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return None
+    local = local.lower()
+    if not _LOCAL_RE.match(local) or not _DOMAIN_RE.match(domain):
+        return None
+    value = f"{local}@{domain}"
+    return value if len(value) <= 254 else None
 
 
 def mask_email(email: str) -> str:
@@ -68,8 +88,13 @@ def mask_email(email: str) -> str:
 
 
 def email_of(session: Session, user_id: int) -> str | None:
+    """Почта аккаунта. Одна на аккаунт (`uq_user_identity_user_kind`); порядок — на
+    случай старой базы без ограничения: ответ всё равно один и тот же."""
     return session.scalar(
-        select(UserIdentity.value).where(UserIdentity.user_id == user_id, UserIdentity.kind == KIND_EMAIL)
+        select(UserIdentity.value)
+        .where(UserIdentity.user_id == user_id, UserIdentity.kind == KIND_EMAIL)
+        .order_by(UserIdentity.id)
+        .limit(1)
     )
 
 
@@ -139,21 +164,30 @@ def attach_email(session: Session, user: BotUser, email: str) -> BotUser:
 
     Почта ничья — добавляем (прежняя почта аккаунта заменяется). Почта у «пустого»
     аккаунта (входил только по ней) — сливаем его сюда. У полноценного — конфликт.
+    Порядок важен для «одна почта на аккаунт» (`uq_user_identity_user_kind`):
+    прежняя почта удаляется ДО слияния, иначе перенос дал бы аккаунту две.
     """
     owner = user_by_email(session, email)
     if owner is not None and owner.id == user.id:
         return user
-    if owner is not None:
-        absorb(session, owner, user)  # AccountConflict, если owner не «пустой»
-        merged_id: int | None = owner.id
-    else:
-        merged_id = None
-    # Одна почта на аккаунт: прежняя (и перенесённая слиянием) уступает новой.
+    if owner is not None and not is_bare(session, owner):
+        raise AccountConflict("account_conflict", "Этот способ входа уже привязан к другому аккаунту.")
     session.execute(
         delete(UserIdentity).where(UserIdentity.user_id == user.id, UserIdentity.kind == KIND_EMAIL)
     )
     session.flush()
-    session.add(UserIdentity(user_id=user.id, kind=KIND_EMAIL, value=email, verified_at=_now()))
+    now = _now()
+    if owner is not None:
+        merged_id: int | None = owner.id
+        absorb(session, owner, user)  # почта переезжает вместе с остальным
+        session.execute(
+            update(UserIdentity)
+            .where(UserIdentity.user_id == user.id, UserIdentity.kind == KIND_EMAIL)
+            .values(verified_at=now)
+        )
+    else:
+        merged_id = None
+        session.add(UserIdentity(user_id=user.id, kind=KIND_EMAIL, value=email, verified_at=now))
     log_event(session, user.id, EVENT_ACCOUNT_LINKED, {"kind": KIND_EMAIL, "merged_user_id": merged_id})
     session.flush()
     return user
@@ -165,13 +199,23 @@ def link_telegram(session: Session, current: BotUser, telegram_user: BotUser) ->
 
     Telegram-аккаунт уже есть всегда (бот заводит его на /start) — поэтому «пустой»
     `current` (вошёл по почте) сливается В него: там подписка, триал, фильтры.
+    Отказы (409): у Telegram уже своя почта (вышло бы две — решение владельца:
+    отказ, не замена), Telegram админа (вход по чужой почте в админский аккаунт).
     """
     if current.id == telegram_user.id:
         return current
     if current.telegram_id is not None:
         raise AccountConflict("telegram_already_linked", "К аккаунту уже привязан другой Telegram.")
+    if telegram_user.is_superuser:
+        raise AccountConflict(ADMIN_LINK_FORBIDDEN, ADMIN_LINK_FORBIDDEN_TEXT)
     if not is_bare(session, current):
         raise AccountConflict("account_conflict", "Этот Telegram уже привязан к другому аккаунту.")
+    existing = email_of(session, telegram_user.id)
+    if existing is not None and email_of(session, current.id) is not None:
+        raise AccountConflict(
+            "email_already_linked",
+            f"К этому Telegram уже привязана почта {mask_email(existing)}, сначала отвяжите её в профиле.",
+        )
     merged_id = current.id
     absorb(session, current, telegram_user)
     log_event(session, telegram_user.id, EVENT_ACCOUNT_LINKED, {"kind": "telegram", "merged_user_id": merged_id})

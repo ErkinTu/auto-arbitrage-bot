@@ -168,109 +168,146 @@ def _text_in(column, values: list[str]):
     )
 
 
-def _feed_conditions() -> list:
-    """Что вообще попадает в ленту. Именно `= true`, не `IS true`: частичный
-    индекс `ix_listing_feed_fresh` объявлен `WHERE is_active`, и `IS true`
-    планировщик с ним не сопоставляет (замер на копии прода: 90 мс против индекса)."""
+def _visible_conditions(L=Listing) -> list:
+    """Что вообще попадает в ленту, для таблицы `L` (Listing или алиас — те же условия
+    применяются к соседям по группе «та же машина», `same_car.one_per_car`). Именно `= true`,
+    не `IS true`: частичный индекс `ix_listing_feed_fresh` объявлен `WHERE is_active`, и
+    `IS true` планировщик с ним не сопоставляет (замер на копии прода: 90 мс против индекса)."""
     return [
-        Listing.is_active == true(),
-        Listing.brand_id.is_not(None),
-        Listing.car_model_id.is_not(None),
-        Listing.year.is_not(None),
-        Listing.current_price_usd.is_not(None),
+        L.is_active == true(),
+        L.brand_id.is_not(None),
+        L.car_model_id.is_not(None),
+        L.year.is_not(None),
+        L.current_price_usd.is_not(None),
         # Мусор цены («2 $», «206 $» — взнос рассрочки, цена в сомах без пересчёта)
         # на сайт не попадает: тот же порог, что у аналитики и бота
         # (`price_implausibly_low/high` в нормализаторе).
-        Listing.current_price_usd >= MIN_PLAUSIBLE_PRICE_USD,
-        Listing.current_price_usd <= MAX_PLAUSIBLE_PRICE_USD,
+        L.current_price_usd >= MIN_PLAUSIBLE_PRICE_USD,
+        L.current_price_usd <= MAX_PLAUSIBLE_PRICE_USD,
         # Цена — выброс своей когорты (> 3× / < ⅓ медианы «модель+год»; ставит
         # пересчёт статистики): Spark за $72 тыс. — опечатка, а не машина.
-        Listing.price_suspect.is_not(True),
-        # Копии одной машины (задача 98): в ленте, «Лучшем», похожих, счётчиках и
-        # гистограммах — только представитель группы; копии — по ссылке и в «та же машина».
-        same_car.one_per_car(),
+        L.price_suspect.is_not(True),
     ]
 
 
-def _brand_model_condition(brand_ids: list[int], model_ids: list[int]):
+def _feed_conditions() -> list:
+    """Лента без фильтра запроса (чипы фильтра, города): видимые + одна карточка на машину
+    (задача 98) — лучшая копия группы среди видимых."""
+    return [*_visible_conditions(), same_car.one_per_car(_visible_conditions)]
+
+
+def _brand_model_condition(brand_ids: list[int], model_ids: list[int], L=Listing):
     """Марки и модели как пары «марка → её модели» (задача 101): Toyota (Camry, RAV4) + Lexus
     (без моделей) = Camry и RAV4 у Toyota и любой Lexus. Модель без своей марки в списке
-    (старая ссылка `?model_id=`) — просто эта модель."""
+    (старая ссылка `?model_id=`) — просто эта модель. Чужие/несуществующие модели при
+    заданных марках API отбрасывает заранее (`resolve_model_ids`)."""
     if not model_ids:
-        return Listing.brand_id.in_(brand_ids) if brand_ids else None
-    by_model = Listing.car_model_id.in_(model_ids)
+        return L.brand_id.in_(brand_ids) if brand_ids else None
+    by_model = L.car_model_id.in_(model_ids)
     if not brand_ids:
         return by_model
     brands_with_models = select(CarModel.brand_id).where(CarModel.id.in_(model_ids)).scalar_subquery()
-    whole_brands = and_(Listing.brand_id.in_(brand_ids), Listing.brand_id.not_in(brands_with_models))
+    whole_brands = and_(L.brand_id.in_(brand_ids), L.brand_id.not_in(brands_with_models))
     return or_(by_model, whole_brands)
 
 
-def _base_query(flt: FeedFilter, *, now: datetime) -> Select:
-    """Активные объявления с распознанной маркой/моделью/годом и ценой.
+def resolve_model_ids(session: Session, brand_ids: list[int], model_ids: list[int]) -> list[int]:
+    """Модели фильтра, которые имеют смысл (задача 101, ревью 03.12): при заданных марках —
+    только существующие модели этих марок (чужая/несуществующая отбрасывается, и марка без
+    оставшихся моделей становится «вся марка»). Без марок — как прислали (несуществующая
+    модель честно даёт пустую выдачу)."""
+    if not model_ids or not brand_ids:
+        return model_ids
+    rows = session.scalars(
+        select(CarModel.id).where(CarModel.id.in_(model_ids), CarModel.brand_id.in_(brand_ids))
+    ).all()
+    return sorted(set(rows))
 
-    Новое объявление видно с `feed_at` — плавное появление после обхода
-    (`sync._schedule_feed_reveal`); NULL — сразу.
-    """
-    conditions = _feed_conditions()
-    conditions.append(or_(Listing.feed_at.is_(None), Listing.feed_at <= now))
-    brand_model = _brand_model_condition(flt.brand_ids, flt.model_ids)
+
+def _filter_conditions(flt: FeedFilter, now: datetime, L=Listing) -> list:
+    """Условия ленты + фильтр запроса для таблицы `L`. Один и тот же набор — и для самой
+    строки, и для соседей по группе (`same_car.one_per_car`): видна лучшая копия машины
+    среди прошедших фильтр, поэтому машина не пропадает, если под фильтр (источник, цена,
+    город…) подошла только копия. Курсор и сортировка сюда не входят."""
+    conditions = _visible_conditions(L)
+    conditions.append(or_(L.feed_at.is_(None), L.feed_at <= now))
+    brand_model = _brand_model_condition(flt.brand_ids, flt.model_ids, L)
     if brand_model is not None:
         conditions.append(brand_model)
     if flt.cities:
-        conditions.append(_text_in(Listing.city, flt.cities))
+        conditions.append(_text_in(L.city, flt.cities))
     if flt.region_cities is not None:
         # Пустой список (регион без объявлений) → ничего, а не «всё».
-        conditions.append(Listing.city.in_(flt.region_cities))
+        conditions.append(L.city.in_(flt.region_cities))
     for column, values in (
-        (Listing.body_type, flt.body_types),
-        (Listing.gearbox, flt.gearboxes),
-        (Listing.drive_type, flt.drive_types),
-        (Listing.steering_wheel, flt.steering),
+        (L.body_type, flt.body_types),
+        (L.gearbox, flt.gearboxes),
+        (L.drive_type, flt.drive_types),
+        (L.steering_wheel, flt.steering),
     ):
         if values is not None:
             conditions.append(_text_in(column, values))
     if flt.customs:
-        conditions.append(Listing.customs_status == flt.customs)
+        conditions.append(L.customs_status == flt.customs)
     if flt.source:
-        conditions.append(
-            Listing.source_id.in_(select(Source.id).where(Source.name.ilike(f"{flt.source}%")))
-        )
+        conditions.append(L.source_id.in_(select(Source.id).where(Source.name.ilike(f"{flt.source}%"))))
     if flt.price_from is not None:
-        conditions.append(Listing.current_price_usd >= flt.price_from)
+        conditions.append(L.current_price_usd >= flt.price_from)
     if flt.price_to is not None:
-        conditions.append(Listing.current_price_usd <= flt.price_to)
+        conditions.append(L.current_price_usd <= flt.price_to)
     if flt.year_from is not None:
-        conditions.append(Listing.year >= flt.year_from)
+        conditions.append(L.year >= flt.year_from)
     if flt.year_to is not None:
-        conditions.append(Listing.year <= flt.year_to)
+        conditions.append(L.year <= flt.year_to)
     # Пробег: границы применяются только к известному пробегу — NULL (у lalafo
     # ~43%) под «до 100 000 км» не попадает, иначе фильтр бы врал.
     if flt.mileage_from is not None:
-        conditions.append(Listing.mileage_km >= flt.mileage_from)
+        conditions.append(L.mileage_km >= flt.mileage_from)
     if flt.mileage_to is not None:
-        conditions.append(Listing.mileage_km <= flt.mileage_to)
+        conditions.append(L.mileage_km <= flt.mileage_to)
     if flt.seller_type:
-        conditions.append(Listing.seller_type == flt.seller_type)
+        conditions.append(L.seller_type == flt.seller_type)
     if flt.fuel_groups:
-        conditions.append(Listing.fuel_group.in_(flt.fuel_groups))
+        conditions.append(L.fuel_group.in_(flt.fuel_groups))
     if flt.with_photo:
-        conditions.append(Listing.image_url.is_not(None))
+        conditions.append(L.image_url.is_not(None))
     if flt.new_24h:
-        conditions.append(Listing.first_seen_at >= now - timedelta(hours=24))
+        conditions.append(L.first_seen_at >= now - timedelta(hours=24))
     if flt.price_dropped:
         history = aliased(ListingPriceHistory)
         conditions.append(
             exists().where(
-                history.listing_id == Listing.id,
+                history.listing_id == L.id,
                 history.observed_at >= now - PRICE_DROP_WINDOW,
-                history.price_usd > Listing.current_price_usd,
+                history.price_usd > L.current_price_usd,
             )
         )
+    return conditions
+
+
+def _base_query(flt: FeedFilter, *, now: datetime, extra=None) -> Select:
+    """Активные объявления с распознанной маркой/моделью/годом и ценой, одна карточка на
+    машину (лучшая копия группы среди прошедших фильтр, задача 98).
+
+    Новое объявление видно с `feed_at` — плавное появление после обхода
+    (`sync._schedule_feed_reveal`); NULL — сразу. `extra(L)` — добавочные условия
+    вызывающего (окно «Лучшего», модель похожих), тоже применяются и к соседям по группе.
+    """
+
+    def conditions_for(L) -> list:
+        return [*_filter_conditions(flt, now, L), *(extra(L) if extra else ())]
+
     # Без JOIN-ов: с ними планировщик уходил в полный проход по `listings` с
     # top-N сортировкой (~200 мс на 120k активных); без них сортировка берётся
     # из индекса `ix_listing_feed_fresh`. Имена марок/моделей — `_names`.
-    return select(Listing).where(*conditions)
+    return select(Listing).where(*conditions_for(Listing), same_car.one_per_car(conditions_for))
+
+
+def _not_same_car(ref: Listing):
+    """Не это объявление и не копии той же машины (для «похожих»)."""
+    if ref.car_group_id is None:
+        return Listing.id != ref.id
+    return and_(Listing.id != ref.id, or_(Listing.car_group_id.is_(None), Listing.car_group_id != ref.car_group_id))
 
 
 def _order(query: Select, sort: Sort, cursor: str | None, *, by_seen: bool = False) -> Select:
@@ -743,7 +780,7 @@ def _similar_score(ref: Listing):
 
 def _similar_page(session: Session, base: Select, flt: FeedFilter, ref: Listing, *, limit: int, cursor: str | None, now) -> dict:
     offset = _similar_offset(cursor)
-    ordered = base.where(Listing.id != ref.id).order_by(_similar_score(ref), Listing.id)
+    ordered = base.where(_not_same_car(ref)).order_by(_similar_score(ref), Listing.id)
     items: list[dict] = []
     scanned = 0
     while len(items) < limit:
@@ -1033,12 +1070,15 @@ def similar_listings(session: Session, listing_id: int, *, limit: int = 8) -> li
     now = _now()
     price = float(listing.current_price_usd or 0)
     query = (
-        _base_query(FeedFilter(with_photo=True), now=now)
-        .where(
-            Listing.id != listing.id,
-            Listing.car_model_id == listing.car_model_id,
-            Listing.year.between(listing.year - SIMILAR_YEAR_SPAN, listing.year + SIMILAR_YEAR_SPAN),
+        _base_query(
+            FeedFilter(with_photo=True),
+            now=now,
+            extra=lambda L: [
+                L.car_model_id == listing.car_model_id,
+                L.year.between(listing.year - SIMILAR_YEAR_SPAN, listing.year + SIMILAR_YEAR_SPAN),
+            ],
         )
+        .where(_not_same_car(listing))
         .order_by(
             _similar_score(listing) if price else func.abs(Listing.year - listing.year),
             Listing.id,
@@ -1074,8 +1114,8 @@ def _best_candidate(item: dict, listing: Listing, now: datetime) -> best_picks.C
 def _best_scan(session: Session, now: datetime, cfg: best_picks.BestConfig, size: int) -> list[best_picks.Pick]:
     result: list[best_picks.Pick] = []
     for hours in (24, 72):
-        base = _base_query(FeedFilter(with_photo=True), now=now).where(
-            Listing.first_seen_at >= now - timedelta(hours=hours)
+        base = _base_query(
+            FeedFilter(with_photo=True), now=now, extra=lambda L, h=hours: [L.first_seen_at >= now - timedelta(hours=h)]
         )
         # По дате получения, а не «Свежим»: окно отбора — тоже по first_seen_at.
         ordered = base.order_by(Listing.first_seen_at.desc(), Listing.id.desc())

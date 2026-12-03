@@ -25,8 +25,10 @@ sha256 токенов; не JWT — сессию надо отзывать мг�
   app — пара токенов (стандарт OAuth для мобильных): короткий access
         (`SITE_APP_ACCESS_TTL_MINUTES`) в `Authorization: Bearer` и refresh
         (`SITE_APP_REFRESH_TTL_DAYS`), который приложение держит в
-        Keychain/Keystore. Refresh одноразовый: каждое обновление выдаёт новый
-        (ротация); предъявили уже погашенный — признак кражи, сессия закрывается.
+        Keychain/Keystore. Refresh — `<id сессии>.<секрет>`, одноразовый: каждое
+        обновление выдаёт новый (ротация, «семейство токенов» — см.
+        `refresh_app_tokens`); повтор погашенного, когда новый уже в ходу, —
+        признак кражи, сессия закрывается.
 
 Админ: сессия обычная, но права админа — только `SITE_ADMIN_FRESH_HOURS` с момента
 входа (повторное подтверждение для привилегированных действий). Дальше он видит
@@ -36,6 +38,7 @@ sha256 токенов; не JWT — сессию надо отзывать мг�
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
 import secrets
 from dataclasses import dataclass
@@ -53,9 +56,6 @@ logger = logging.getLogger(__name__)
 
 SESSION_COOKIE = "sk_session"
 LAST_SEEN_REFRESH = timedelta(minutes=5)
-# Погашенный refresh, предъявленный в эти секунды после ротации, — гонка двух
-# запросов приложения, а не кража: отказ без закрытия сессии.
-REFRESH_REUSE_GRACE = timedelta(seconds=30)
 
 Role = Literal["guest", "user", "subscriber", "admin"]
 _RANK: dict[str, int] = {"guest": 0, "user": 1, "subscriber": 2, "admin": 3}
@@ -294,19 +294,32 @@ def exchange_login_token(
     return open_site_session(session, user, user_agent=user_agent, method="link", client=client)
 
 
-def _issue_app_pair(row: SiteSession, now: datetime) -> AppTokens:
-    """Новая пара токенов приложения в строке сессии (refresh — ротация)."""
-    access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-    row.access_hash = _hash(access)
-    row.access_expires_at = now + access_ttl()
-    row.token_hash = _hash(refresh)
-    row.expires_at = now + session_ttl("app")
-    return AppTokens(
+def _new_app_pair(session_id: int, now: datetime) -> tuple[AppTokens, dict]:
+    """Новая пара токенов приложения: сами токены и значения колонок для строки сессии.
+    Refresh = `<id сессии>.<секрет>`: по id сессия находится и тогда, когда секрет
+    уже не текущий (повтор или кража), в базе — sha256 секрета."""
+    access, secret = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    values = {
+        "access_hash": _hash(access),
+        "access_expires_at": now + access_ttl(),
+        "token_hash": _hash(secret),
+        "expires_at": now + session_ttl("app"),
+    }
+    tokens = AppTokens(
         access_token=access,
-        access_expires_at=row.access_expires_at,
-        refresh_token=refresh,
-        refresh_expires_at=row.expires_at,
+        access_expires_at=values["access_expires_at"],
+        refresh_token=f"{session_id}.{secret}",
+        refresh_expires_at=values["expires_at"],
     )
+    return tokens, values
+
+
+def _parse_refresh(refresh_token: str | None) -> tuple[int, str] | None:
+    """`<id>.<секрет>` → (id, секрет); старый формат (без точки) и мусор — None."""
+    sid, dot, secret = (refresh_token or "").partition(".")
+    if not dot or not secret or not sid.isdigit() or len(sid) > 18:
+        return None
+    return int(sid), secret
 
 
 def _viewer(user: BotUser, row: SiteSession, now: datetime) -> Viewer:
@@ -334,7 +347,9 @@ def open_site_session(
     )
     row = SiteSession(
         user_id=user.id,
-        token_hash="",
+        # Временное уникальное значение: у приложения refresh содержит id сессии,
+        # поэтому хэш ставится после flush.
+        token_hash=_hash(secrets.token_urlsafe(32)),
         expires_at=now + session_ttl(client),
         device=device_label(user_agent),
         client=client,
@@ -343,13 +358,16 @@ def open_site_session(
     )
     cookie_token: str | None = None
     tokens: AppTokens | None = None
-    if client == "app":
-        tokens = _issue_app_pair(row, now)
-    else:
+    if client != "app":
         cookie_token = secrets.token_urlsafe(32)
         row.token_hash = _hash(cookie_token)
     session.add(row)
     session.flush()
+    if client == "app":
+        tokens, values = _new_app_pair(row.id, now)
+        for key, value in values.items():
+            setattr(row, key, value)
+        session.flush()
     closed = _trim_sessions(session, user.id, row.id, client)
     log_event(session, user.id, EVENT_SITE_LOGIN, {"method": method, "client": client})
     session.commit()
@@ -407,51 +425,80 @@ def resolve_bearer(session: Session, access_token: str) -> Viewer:
     if user is None:
         raise TokenError("invalid_token")
     last_seen = _aware(row.last_seen_at)
-    if last_seen is None or now - last_seen > LAST_SEEN_REFRESH:
+    if row.token_used_at is None:
+        # Первый запрос с access нового поколения: ответ ротации дошёл, повтор
+        # прошлого refresh с этого момента — кража (`refresh_app_tokens`).
+        row.token_used_at = now
+        row.last_seen_at = now
+        session.commit()
+    elif last_seen is None or now - last_seen > LAST_SEEN_REFRESH:
         row.last_seen_at = now
         session.commit()
     return _viewer(user, row, now)
 
 
+def _kill(session: Session, row: SiteSession, why: str) -> TokenError:
+    logger.warning("Refresh-токен: %s — сессия %s закрыта (user_id=%s)", why, row.id, row.user_id)
+    session.delete(row)
+    session.commit()
+    return TokenError("refresh_reused")
+
+
 def refresh_app_tokens(session: Session, refresh_token: str) -> tuple[AppTokens, Viewer]:
     """Обновить пару токенов приложения (ротация refresh, срок сессии продлевается).
 
-    Предъявлен refresh, погашенный прошлой ротацией: в первые
-    `REFRESH_REUSE_GRACE` — гонка двух запросов, просто отказ; позже — его
-    кто-то сохранил, сессия закрывается целиком (украденный refresh бесполезен).
+    «Семейство токенов»: refresh = `<id сессии>.<секрет>`, у сессии — текущий секрет,
+    прошлый и отметка «текущее поколение уже использовано» (`token_used_at`: запрос с
+    новым access или refresh по новому refresh).
+
+    - текущий секрет → ротация условным UPDATE (`WHERE token_hash = текущий`): из двух
+      одновременных запросов один получит пару, другой — `refresh_rotated`;
+    - прошлый секрет, а новое поколение ещё не использовано → ответ прошлой ротации
+      потерялся: ротируем заново (прошлый остаётся тем же прошлым);
+    - прошлый секрет при использованном новом поколении или незнакомый секрет живой
+      сессии → кто-то держит копию: сессия закрывается, `refresh_reused`;
+    - старый формат без точки → `invalid_token` (вход заново).
     """
-    if not refresh_token:
+    parsed = _parse_refresh(refresh_token)
+    if parsed is None:
         raise TokenError("invalid_token")
-    hashed = _hash(refresh_token)
+    session_id, secret = parsed
+    row = session.get(SiteSession, session_id)
+    if row is None or row.client != "app":
+        raise TokenError("invalid_token")
     now = _now()
-    row = session.scalar(
-        select(SiteSession).where(
-            SiteSession.client == "app",
-            or_(SiteSession.token_hash == hashed, SiteSession.prev_token_hash == hashed),
-        )
-    )
-    if row is None:
-        raise TokenError("invalid_token")
-    if row.token_hash != hashed:
-        rotated_at = _aware(row.rotated_at)
-        if rotated_at is not None and now - rotated_at <= REFRESH_REUSE_GRACE:
-            raise TokenError("refresh_rotated")
-        logger.warning("Повтор погашенного refresh-токена: сессия %s закрыта (user_id=%s)", row.id, row.user_id)
-        session.delete(row)
-        session.commit()
-        raise TokenError("refresh_reused")
     if _aware(row.expires_at) <= now:
         session.delete(row)
         session.commit()
         raise TokenError("session_expired")
+    hashed = _hash(secret)
+    current = row.token_hash
+    if hmac.compare_digest(hashed, current):
+        guard = (SiteSession.token_hash == hashed,)
+        prev = hashed
+    elif row.prev_token_hash and hmac.compare_digest(hashed, row.prev_token_hash):
+        if row.token_used_at is not None:
+            raise _kill(session, row, "повтор прошлого при использованном новом")
+        guard = (SiteSession.token_hash == current, SiteSession.prev_token_hash == hashed,
+                 SiteSession.token_used_at.is_(None))
+        prev = hashed
+    else:
+        raise _kill(session, row, "незнакомый секрет")
     user = session.get(BotUser, row.user_id)
     if user is None:
         raise TokenError("invalid_token")
-    row.prev_token_hash = row.token_hash
-    row.rotated_at = now
-    row.last_seen_at = now
-    tokens = _issue_app_pair(row, now)
+    tokens, values = _new_app_pair(row.id, now)
+    rotated = session.execute(
+        update(SiteSession)
+        .where(SiteSession.id == row.id, *guard)
+        .values(**values, prev_token_hash=prev, rotated_at=now, last_seen_at=now, token_used_at=None)
+        .execution_options(synchronize_session=False)
+    )
+    if rotated.rowcount != 1:
+        session.rollback()
+        raise TokenError("refresh_rotated")
     session.commit()
+    session.refresh(row)
     return tokens, _viewer(user, row, now)
 
 
@@ -504,8 +551,18 @@ def session_id_for_access(session: Session, access_token: str) -> int | None:
 
 
 def session_id_for_refresh(session: Session, refresh_token: str) -> int | None:
+    """Сессия приложения по refresh (для выхода): текущий или прошлый секрет."""
+    parsed = _parse_refresh(refresh_token)
+    if parsed is None:
+        return None
+    session_id, secret = parsed
+    hashed = _hash(secret)
     return session.scalar(
-        select(SiteSession.id).where(SiteSession.client == "app", SiteSession.token_hash == _hash(refresh_token))
+        select(SiteSession.id).where(
+            SiteSession.id == session_id,
+            SiteSession.client == "app",
+            or_(SiteSession.token_hash == hashed, SiteSession.prev_token_hash == hashed),
+        )
     )
 
 

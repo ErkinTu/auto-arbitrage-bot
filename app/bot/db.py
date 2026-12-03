@@ -46,6 +46,7 @@ from app.models import (
     UserEvent,
     UserFilter,
 )
+from app.services import shown_listings
 from app.services.blocklist import (
     KIND_BRAND,
     KIND_CITY,
@@ -1204,17 +1205,17 @@ def _block_labels(session, listing: Listing) -> dict[str, tuple[str, str]]:
 
 
 def was_sent_to(telegram_id: int, listing_id: int) -> bool:
-    """Бот присылал это объявление этому человеку (кнопки старых карточек — с числом)."""
+    """Бот показывал это объявление этому человеку — рассылкой, превью фильтра или
+    витриной (`services/shown_listings.py`). Проверка всех кнопок карточки."""
     with SessionLocal() as session:
-        return (
-            session.scalar(
-                select(SentNotification.id)
-                .join(BotUser, BotUser.id == SentNotification.user_id)
-                .where(BotUser.telegram_id == telegram_id, SentNotification.listing_id == listing_id)
-                .limit(1)
-            )
-            is not None
-        )
+        return shown_listings.was_shown_to(session, telegram_id, listing_id)
+
+
+def mark_shown(telegram_id: int, listing_ids: list[int]) -> None:
+    """Запомнить карточки витрины, показанные человеку (кнопки под ними)."""
+    with SessionLocal() as session:
+        shown_listings.mark_shown(session, telegram_id, listing_ids)
+        session.commit()
 
 
 def block_options(listing_id: int) -> BlockOptions | None:

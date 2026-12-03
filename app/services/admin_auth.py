@@ -75,7 +75,7 @@ def too_many_attempts(client: str) -> bool:
 class AdminIdentity:
     """Кто вошёл. ORM-объект наружу не отдаём — роутеру нужны только эти поля."""
 
-    telegram_id: int
+    telegram_id: int | None  # None — вход на сайт по почте (аккаунт без Telegram)
     username: str | None
     first_name: str | None
     session_expires_at: datetime

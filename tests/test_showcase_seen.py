@@ -14,6 +14,7 @@ import contextlib
 from decimal import Decimal
 from types import SimpleNamespace
 
+import pytest
 import app.bot.db as botdb
 from app.bot import showcase
 from app.bot.keyboards import BestCB, HideCB, UnhideCB, best_more_kb, card_kb, more_rows, with_rows
@@ -236,3 +237,11 @@ def test_hide_and_unhide_keep_the_showcase_button(monkeypatch) -> None:
 
     asyncio.run(handlers.unhide_cb(query, UnhideCB(block_id=1, listing_id=3)))
     assert message.reply_markup.inline_keyboard == card.inline_keyboard
+
+
+@pytest.fixture(autouse=True)
+def _cards_were_shown(monkeypatch):
+    """Кнопки карточек работают только для показанного человеку (03.12.2026,
+    `handlers._button_listing`); здесь проверяется не это — считаем показанным.
+    Сама проверка — tests/test_listing_tokens_bot.py."""
+    monkeypatch.setattr(botdb, "was_sent_to", lambda telegram_id, listing_id: True)

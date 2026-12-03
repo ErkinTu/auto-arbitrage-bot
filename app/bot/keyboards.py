@@ -189,14 +189,18 @@ def _listing_from_button(value: object) -> int:
     значение — с числом так перебиралась бы база (фото и WhatsApp продавца через
     «📷 Все фото»). Подделанный токен → 0 («кнопка устарела»). Число — кнопки,
     отправленные до 03.12.2026: → −id, обработчик пустит его, только если бот
-    присылал это объявление этому человеку (`handlers._button_listing`)."""
+    присылал это объявление этому человеку (`handlers._button_listing`).
+
+    Строка из 11 символов — сначала токен (он бывает и из одних цифр), и только если не
+    токен — старое число. Цифры — только ASCII (`²`, `٣` → 0, а не падение)."""
     if isinstance(value, int):
         return value
     text = str(value)
-    if text.isdigit():
-        return -int(text)
     listing_id = public_ids.decode_token(text)
-    return listing_id if listing_id is not None else 0
+    if listing_id is not None:
+        return listing_id
+    number = public_ids.parse_number(text)
+    return -number if number is not None else 0
 
 
 ButtonListing = Annotated[int, BeforeValidator(_listing_from_button)]

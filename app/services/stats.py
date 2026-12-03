@@ -9,7 +9,6 @@ from types import SimpleNamespace
 from sqlalchemy import delete, insert, select, update
 from sqlalchemy.orm import Session
 
-from app.services.same_car import one_per_car
 from app.core.config import get_settings
 from app.models import DailyMarketStat, Listing
 from app.services.regions import is_foreign
@@ -87,6 +86,26 @@ def plausible_mileage(mileage_km: int | None, year: int | None, now: datetime | 
     return mileage_km if year is not None and year >= current_year - 1 else None
 
 
+def one_per_car_rows(rows):
+    """Одна машина — один голос (задача 98) для выборки, уже отфильтрованной в Python:
+    из копий одной группы остаётся лучшая по `car_group_rank` среди попавших в выборку
+    (то же правило, что `same_car.one_per_car` в SQL). Порядок строк сохраняется."""
+    best: dict[int, int] = {}
+    for row in rows:
+        if row.car_group_id is not None:
+            rank = row.car_group_rank if row.car_group_rank is not None else 0
+            best[row.car_group_id] = min(best.get(row.car_group_id, rank), rank)
+    out = []
+    for row in rows:
+        if row.car_group_id is not None:
+            rank = row.car_group_rank if row.car_group_rank is not None else 0
+            if rank != best[row.car_group_id]:
+                continue
+            best[row.car_group_id] = -1  # равные ранги (NULL) — всё равно одна копия
+        out.append(row)
+    return out
+
+
 def mileage_bucket(mileage_km: int | None) -> str:
     if mileage_km is None:
         return "unknown"
@@ -137,11 +156,14 @@ def rebuild_daily_market_stats(
             Listing.city,
             Listing.current_price_usd,
             Listing.price_suspect,
+            Listing.car_group_id,
+            Listing.car_group_rank,
         ).where(
+            # Копии одной машины (задача 98) читаем ВСЕ: метка выброса и медиана когорты
+            # считаются по каждому объявлению (иначе у скрытой копии `price_suspect` застывал),
+            # а схлопка — только для средней, ниже (`_one_per_car`).
             Listing.is_active.is_(True),
             Listing.analytics_eligible.is_(True),
-            # Одна машина — один голос в средней (задача 98): копии группы не считаем.
-            one_per_car(),
             Listing.last_seen_at >= seen_after,
             Listing.current_price_usd.is_not(None),
             Listing.brand_id.is_not(None),
@@ -179,6 +201,7 @@ def rebuild_daily_market_stats(
     groups: dict[tuple, list[Decimal]] = defaultdict(list)
     suspect_changes: dict[bool | None, list[int]] = defaultdict(list)
     now = datetime.now(timezone.utc)
+    sample = []
     for listing in listings:
         price = Decimal(listing.current_price_usd)
         bounds = cohort_bounds.get((listing.brand_id, listing.car_model_id, listing.year))
@@ -189,6 +212,9 @@ def rebuild_daily_market_stats(
             suspect_changes[suspect].append(listing.id)
         if suspect:
             continue  # выброс относительно своей когорты — вне avg/median/sample_count
+        sample.append(listing)
+    for listing in one_per_car_rows(sample):
+        price = Decimal(listing.current_price_usd)
         key = (
             listing.brand_id,
             listing.car_model_id,

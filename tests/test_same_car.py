@@ -206,12 +206,16 @@ def test_representative_is_active_and_richest() -> None:
 
     base = dict(engine_volume=None, gearbox=None, drive_type=None, body_type=None, steering_wheel=None,
                 description=None, seller_phone_hash=None, customs_status="unknown", image_url=None,
-                source_updated_at=None, first_seen_at=NOW)
+                source_updated_at=None, first_seen_at=NOW, current_price_usd=20000, analytics_eligible=True,
+                price_suspect=None, feed_at=None)
     poor = N(id=1, is_active=True, mileage_km=None, image_urls=None, **base)
     rich = N(id=2, is_active=True, mileage_km=90_000, image_urls=["a", "b", "c"], **base)
     richer_but_gone = N(id=3, is_active=False, mileage_km=1, image_urls=["a"] * 10, **base)
     assert same_car.pick_representative([poor, rich, richer_but_gone]).id == 2
     assert same_car.pick_representative([richer_but_gone]) is None
+    # Богатая, но с кривой ценой — хуже бедной с нормальной.
+    junk_price = N(id=4, is_active=True, mileage_km=90_000, image_urls=["a"] * 10, **{**base, "current_price_usd": 50})
+    assert same_car.pick_representative([poor, junk_price]).id == 1
 
 
 def test_market_average_counts_one_car_once(client) -> None:  # noqa: F811
@@ -232,3 +236,193 @@ def test_market_average_counts_one_car_once(client) -> None:  # noqa: F811
         samples = sum(r.sample_count for r in rows)
         assert samples == 3  # 1 (группа) + 2, а не 6
         assert len(others) == 2
+
+
+
+# --- ревью 03.12: «лучшая копия среди подходящих», лимит группы, телефоны --------------
+
+
+def _feed_ids(Factory, **flt) -> list[int]:
+    from app.services import public_feed as pf
+
+    with Factory() as s:
+        return [x["id"] for x in pf.feed_page(s, pf.FeedFilter(**flt), limit=48)["items"]]
+
+
+def _count(Factory, **flt) -> int:
+    from app.services import public_feed as pf
+
+    with Factory() as s:
+        return pf.feed_count(s, pf.FeedFilter(**flt))["count"]
+
+
+def _pair_group(Factory, ids, rich_kw=None, poor_kw=None):
+    """Одна машина дважды: mashina (богатая, ранг 0) и lalafo (бедная, ранг 1) + чужая."""
+    with Factory() as s:
+        rich = _listing(s, ids, image_urls=[f"https://x/{n}.jpg" for n in range(6)], engine_volume=2.5,
+                        gearbox="Автомат", analytics_eligible=True, **(rich_kw or {}))
+        poor = _listing(s, ids, source_id=ids["lalafo"], image_urls=None, mileage_km=None,
+                        analytics_eligible=True, **(poor_kw or {}))
+        other = _listing(s, ids, current_price_usd=30000, analytics_eligible=True)
+        ids_ = rich.id, poor.id, other.id
+    with Factory() as s:
+        same_car.regroup(s, [(ids_[0], ids_[1])])
+        s.commit()
+    return ids_
+
+
+def test_representative_deactivated_copy_visible_without_regroup(client) -> None:  # noqa: F811
+    from app.models import Listing
+
+    _, Factory, ids = client
+    rich, poor, other = _pair_group(Factory, ids)
+    assert set(_feed_ids(Factory)) == {rich, other}
+    with Factory() as s:  # лучшую копию сняли — пересчёта групп ещё не было
+        s.get(Listing, rich).is_active = False
+        s.commit()
+    assert set(_feed_ids(Factory)) == {poor, other}
+    assert _count(Factory) == 2
+
+
+def test_implausible_price_of_best_copy_shows_the_other(client) -> None:  # noqa: F811
+    from app.models import Listing
+
+    _, Factory, ids = client
+    rich, poor, other = _pair_group(Factory, ids)
+    with Factory() as s:  # цена «съехала» у лучшей копии после пересчёта
+        s.get(Listing, rich).current_price_usd = 200
+        s.commit()
+    assert set(_feed_ids(Factory)) == {poor, other}
+    # После пересчёта годная копия становится рангом 0.
+    with Factory() as s:
+        same_car.regroup(s, [(rich, poor)])
+        s.commit()
+        assert s.get(Listing, poor).car_group_rank == 0
+    with Factory() as s:
+        s.get(Listing, rich).current_price_usd = 20000
+        s.get(Listing, rich).price_suspect = True
+        s.commit()
+    assert set(_feed_ids(Factory)) == {poor, other}
+
+
+def test_filter_matching_only_the_copy_shows_it_once(client) -> None:  # noqa: F811
+    _, Factory, ids = client
+    rich, poor, other = _pair_group(
+        Factory, ids, rich_kw={"current_price_usd": 21000, "city": "Бишкек"},
+        poor_kw={"current_price_usd": 18000, "city": "Ош"},
+    )
+    cases = [
+        ({}, {rich, other}),
+        ({"source": "lalafo"}, {poor}),
+        ({"source": "mashina"}, {rich, other}),
+        ({"price_to": 19000}, {poor}),
+        ({"price_from": 20000}, {rich, other}),
+        ({"cities": ["Ош"]}, {poor}),
+        ({"cities": ["Бишкек", "Ош"]}, {rich, other}),  # обе подходят — одна карточка, лучшая
+        ({"mileage_to": 100_000}, {rich, other}),  # у бедной пробега нет
+    ]
+    for flt, expected in cases:
+        found = _feed_ids(Factory, **flt)
+        assert set(found) == expected, flt
+        assert len(found) == len(set(found)) == _count(Factory, **flt), flt
+
+
+def test_histogram_and_facets_count_one_car(client) -> None:  # noqa: F811
+    from app.services import public_feed as pf
+
+    _, Factory, ids = client
+    _pair_group(Factory, ids, poor_kw={"current_price_usd": 18000})
+    with Factory() as s:
+        assert sum(pf.feed_histograms(s, pf.FeedFilter())["price"]["counts"]) == 2
+        assert sum(pf.feed_histograms(s, pf.FeedFilter(source="lalafo"))["price"]["counts"]) == 1
+        assert sum(pf.feed_cities(s).values()) == 2
+
+
+def test_similar_excludes_whole_group(client) -> None:  # noqa: F811
+    from app.services import public_feed as pf
+
+    _, Factory, ids = client
+    rich, poor, other = _pair_group(Factory, ids)
+    with Factory() as s:  # копию-соседа нужно скрыть и из «похожих», даже если она лучшая под фильтром
+        similar = {x["id"] for x in pf.similar_listings(s, poor)}
+        assert similar == {other}
+        page = pf.feed_page(s, pf.FeedFilter(source="mashina"), sort="similar", near=poor)
+        assert {x["id"] for x in page["items"]} == {other}
+
+
+def test_group_bigger_than_limit_is_not_hidden(client) -> None:  # noqa: F811
+    from app.models import Listing
+
+    _, Factory, ids = client
+    with Factory() as s:
+        members = [_listing(s, ids).id for _ in range(same_car.MAX_GROUP_SIZE + 1)]
+    chain = list(zip(members, members[1:]))  # A~B~C~D~E
+    with Factory() as s:
+        stats = same_car.regroup(s, chain)
+        s.commit()
+        assert stats["too_big"] == 1 and stats["groups"] == 0
+        assert all(s.get(Listing, x).car_group_id is None for x in members)
+    assert len(_feed_ids(Factory)) == len(members)
+    # Ровно лимит — группа.
+    with Factory() as s:
+        assert same_car.regroup(s, chain[:-1])["groups"] == 1
+
+
+def test_different_phones_same_source_are_not_a_pair() -> None:
+    a = Item(1, (1, 1, 2019), None, 90_000, (A,), source_id=1, active=True, phone="p1")
+    b = Item(2, (1, 1, 2019), None, 90_000, (B,), source_id=1, active=True, phone="p2")
+    assert match_pairs([a, b], 8) == {}
+    # Тот же номер, другой источник, нет номера или одно снято — пара есть.
+    for other in (
+        Item(2, (1, 1, 2019), None, 90_000, (B,), source_id=1, active=True, phone="p1"),
+        Item(2, (1, 1, 2019), None, 90_000, (B,), source_id=2, active=True, phone="p2"),
+        Item(2, (1, 1, 2019), None, 90_000, (B,), source_id=1, active=True, phone=None),
+        Item(2, (1, 1, 2019), None, 90_000, (B,), source_id=1, active=False, phone="p2"),
+    ):
+        assert match_pairs([a, other], 8) == {(1, 2): 3}
+
+
+def test_price_suspect_of_hidden_copy_is_recomputed(client) -> None:  # noqa: F811
+    from app.models import Listing
+    from app.services.stats import rebuild_daily_market_stats
+
+    _, Factory, ids = client
+    with Factory() as s:
+        cohort = [_listing(s, ids, current_price_usd=20000, analytics_eligible=True) for _ in range(6)]
+        copy = _listing(s, ids, current_price_usd=20000, analytics_eligible=True, price_suspect=True)
+        main_id, copy_id = cohort[0].id, copy.id
+    with Factory() as s:
+        same_car.regroup(s, [(main_id, copy_id)])
+        s.commit()
+        assert s.get(Listing, copy_id).car_group_rank == 1  # скрытая копия
+        rebuild_daily_market_stats(s, outlier_min_cohort=5, outlier_price_median_multiple=3)
+        s.expire_all()
+        assert s.get(Listing, copy_id).price_suspect is False  # флаг снят и у скрытой
+        s.get(Listing, copy_id).current_price_usd = 90000
+        s.commit()
+        rebuild_daily_market_stats(s, outlier_min_cohort=5, outlier_price_median_multiple=3)
+        s.expire_all()
+        assert s.get(Listing, copy_id).price_suspect is True
+
+
+def test_market_average_takes_best_eligible_copy(client) -> None:  # noqa: F811
+    from app.models import DailyMarketStat, Listing
+    from app.services.stats import rebuild_daily_market_stats
+
+    _, Factory, ids = client
+    with Factory() as s:
+        best = _listing(s, ids, current_price_usd=10000, analytics_eligible=True)
+        copy = _listing(s, ids, current_price_usd=12000, analytics_eligible=True)
+        best_id, copy_id = best.id, copy.id
+    with Factory() as s:
+        same_car.regroup(s, [(best_id, copy_id)])
+        s.commit()
+        rank = {x: s.get(Listing, x).car_group_rank for x in (best_id, copy_id)}
+        top = min(rank, key=rank.get)
+        s.get(Listing, top).is_active = False  # лучшую сняли — голос у копии
+        s.commit()
+        rebuild_daily_market_stats(s, outlier_min_cohort=50)
+        rows = s.query(DailyMarketStat).all()
+        assert sum(r.sample_count for r in rows) == 1
+        alive = ({best_id, copy_id} - {top}).pop()
+        assert float(rows[0].avg_price_usd) == float(s.get(Listing, alive).current_price_usd)

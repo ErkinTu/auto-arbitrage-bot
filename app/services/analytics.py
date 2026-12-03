@@ -139,19 +139,23 @@ def estimate_price(
     customs_status: str | None = None,
 ) -> dict:
     brand, car_model, generation = resolve_vehicle_ids(session, brand_name, model_name, generation_name)
-    conditions = [
-        Listing.is_active.is_(True),
-        Listing.analytics_eligible.is_(True),
-        one_per_car(),  # копии одной машины — один голос (задача 98)
-        Listing.brand_id == brand.id,
-        Listing.car_model_id == car_model.id,
-        Listing.year == year,
-        Listing.current_price_usd.is_not(None),
-    ]
-    if generation:
-        conditions.append(Listing.generation_id == generation.id)
-    if customs_status:
-        conditions.append(Listing.customs_status == customs_status)
+    def sample_of(L) -> list:
+        conditions = [
+            L.is_active.is_(True),
+            L.analytics_eligible.is_(True),
+            L.brand_id == brand.id,
+            L.car_model_id == car_model.id,
+            L.year == year,
+            L.current_price_usd.is_not(None),
+        ]
+        if generation:
+            conditions.append(L.generation_id == generation.id)
+        if customs_status:
+            conditions.append(L.customs_status == customs_status)
+        return conditions
+
+    # Копии одной машины — один голос (задача 98): лучшая копия среди подходящих.
+    conditions = [*sample_of(Listing), one_per_car(sample_of)]
 
     all_samples = session.scalars(select(Listing).where(*conditions).limit(1_000)).all()
     if not all_samples:

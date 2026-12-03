@@ -12,6 +12,7 @@ from app.models import Brand, CarModel, DailyMarketStat, Generation, Listing, Ra
 from app.services.analytics import select_by_mileage
 from app.services.fuel import FUEL_GROUPS, FUEL_LABELS
 from app.services.images import extract_image_url as _extract_image_url
+from app.services.same_car import one_per_car
 from app.services.sources import listing_public_url
 from app.services.stats import merge_customs_split
 
@@ -376,21 +377,27 @@ def get_vehicle_summary(
         raise LookupError("Марка или модель не найдены")
     generation = session.get(Generation, generation_id) if generation_id else None
 
-    conditions = [
-        Listing.is_active.is_(True),
-        Listing.analytics_eligible.is_(True),
-        Listing.brand_id == brand_id,
-        Listing.car_model_id == model_id,
-        Listing.year == year,
-        Listing.current_price_usd.is_not(None),
-    ]
-    if generation_id is not None:
-        conditions.append(Listing.generation_id == generation_id)
+    def cohort_of(L, *, by_fuel: bool) -> list:
+        conditions = [
+            L.is_active.is_(True),
+            L.analytics_eligible.is_(True),
+            L.brand_id == brand_id,
+            L.car_model_id == model_id,
+            L.year == year,
+            L.current_price_usd.is_not(None),
+        ]
+        if generation_id is not None:
+            conditions.append(L.generation_id == generation_id)
+        if by_fuel and fuel is not None:
+            conditions.append(L.fuel_group == fuel)
+        return conditions
 
-    fuels = _fuel_breakdown(session, conditions)
-    if fuel is not None:
-        conditions.append(Listing.fuel_group == fuel)
-    listings = session.scalars(select(Listing).where(*conditions).limit(1000)).all()
+    def one_car_cohort(by_fuel: bool) -> list:
+        # Копии одной машины — один голос (задача 98): лучшая копия среди подходящих.
+        return [*cohort_of(Listing, by_fuel=by_fuel), one_per_car(lambda L: cohort_of(L, by_fuel=by_fuel))]
+
+    fuels = _fuel_breakdown(session, one_car_cohort(False))
+    listings = session.scalars(select(Listing).where(*one_car_cohort(True)).limit(1000)).all()
     if not listings:
         raise LookupError("Недостаточно похожих активных объявлений")
 

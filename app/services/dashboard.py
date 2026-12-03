@@ -19,12 +19,12 @@ from app.models import Brand, Listing
 
 # Одна и та же выборка «годно для аналитики» во всех цифрах дашборда: активное,
 # с распознанной моделью и известной ценой.
-_ANALYTICS_FILTER = (
-    Listing.is_active.is_(True),
-    Listing.analytics_eligible.is_(True),
-    Listing.current_price_usd.is_not(None),
-    one_per_car(),  # копии одной машины — один голос (задача 98)
-)
+def _analytics_rows(L=Listing) -> tuple:
+    return (L.is_active.is_(True), L.analytics_eligible.is_(True), L.current_price_usd.is_not(None))
+
+
+# Копии одной машины — один голос (задача 98): лучшая копия группы среди годных.
+_ANALYTICS_FILTER = (*_analytics_rows(), one_per_car(_analytics_rows))
 
 # То же самое, но без условия на цену: по нему считаются марки и модели.
 _ELIGIBLE_ROWS = (
@@ -40,7 +40,6 @@ def get_dashboard_summary(session: Session) -> dict:
         select(
             func.count(Listing.id),
             func.count(Listing.id).filter(Listing.is_active.is_(True)),
-            func.count(Listing.id).filter(*_ANALYTICS_FILTER),
             # Марки и модели считаются БЕЗ условия на цену — так было до этой
             # правки, и производительность менять числа не должна.
             # Расхождение при этом реальное: 668 объявлений помечены
@@ -52,8 +51,11 @@ def get_dashboard_summary(session: Session) -> dict:
         )
     ).one()
 
+    # Годные — отдельным запросом: схлопка копий (NOT EXISTS) в WHERE идёт anti-join-ом,
+    # а внутри FILTER стала бы подзапросом на каждую строку (замер 03.12: 0,35 → 0,9 с).
     prices = session.execute(
         select(
+            func.count(Listing.id),
             func.avg(Listing.current_price_usd),
             func.percentile_cont(0.5).within_group(Listing.current_price_usd),
         ).where(*_ANALYTICS_FILTER)
@@ -62,12 +64,12 @@ def get_dashboard_summary(session: Session) -> dict:
     return {
         "total_listings": int(counts[0] or 0),
         "active_listings": int(counts[1] or 0),
-        "analytics_eligible_listings": int(counts[2] or 0),
-        "brand_count": int(counts[3] or 0),
-        "model_count": int(counts[4] or 0),
-        "average_price_usd": round(float(prices[0]), 2) if prices[0] is not None else 0.0,
-        "median_price_usd": round(float(prices[1]), 2) if prices[1] is not None else 0.0,
-        "last_seen_at": counts[5],
+        "analytics_eligible_listings": int(prices[0] or 0),
+        "brand_count": int(counts[2] or 0),
+        "model_count": int(counts[3] or 0),
+        "average_price_usd": round(float(prices[1]), 2) if prices[1] is not None else 0.0,
+        "median_price_usd": round(float(prices[2]), 2) if prices[2] is not None else 0.0,
+        "last_seen_at": counts[4],
     }
 
 

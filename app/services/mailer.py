@@ -78,7 +78,8 @@ def send(mail: Mail) -> bool:
                 client.starttls(context=ssl.create_default_context())
             if settings.smtp_username:
                 client.login(settings.smtp_username, settings.smtp_password)
-            client.send_message(msg)
+            # Получатель — явно: не из заголовков письма (их разбор не должен решать, кому уйдёт код).
+            client.send_message(msg, to_addrs=[mail.to])
     except (smtplib.SMTPException, OSError):
         logger.exception("Письмо не отправлено (SMTP %s:%s)", settings.smtp_host, settings.smtp_port)
         return False

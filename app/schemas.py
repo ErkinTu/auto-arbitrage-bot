@@ -180,7 +180,8 @@ class AdminLoginRequest(BaseModel):
 
 
 class AdminMe(BaseModel):
-    telegram_id: int
+    # None — админ вошёл на сайт по почте (аккаунт без Telegram, задача 87).
+    telegram_id: int | None
     username: str | None
     first_name: str | None
     session_expires_at: datetime
@@ -396,6 +397,8 @@ class AdminParserRun(BaseModel):
 
 class AdminListingItem(BaseModel):
     id: int
+    # Токен объявления (`public_ids.encode(id)`) — как в ссылке сайта `/car/<токен>`.
+    token: str
     title: str
     price_usd: float | None
     year: int | None
@@ -432,6 +435,7 @@ class AdminStatusPoint(BaseModel):
 
 class AdminListingDetail(BaseModel):
     id: int
+    token: str  # как в ссылке сайта `/car/<токен>`
     title: str
     raw_title: str | None
     brand: str | None

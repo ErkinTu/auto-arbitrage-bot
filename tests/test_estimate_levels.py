@@ -18,7 +18,7 @@ from app.core.config import get_settings
 from app.db.base import Base
 from app.db.session import get_session
 from app.main import app
-from app.models import BotUser, Brand, CarModel, Listing, ListingSameCar, Source
+from app.models import BotUser, Brand, CarModel, Listing, Source
 from app.services.estimate_levels import estimate_levels, year_step
 from app.services.site_auth import issue_login_token
 from app.services.vehicle_summary import get_vehicle_summary
@@ -111,7 +111,9 @@ def test_level_two_adjusts_neighbour_years_and_level_three_adds_archive(env) -> 
         # Снятый повтор машины, которая ещё в продаже, — не берём второй раз.
         twin = _car(s, ids, year=2019, price=19_500, active=False)
         live = s.query(Listing).filter_by(year=2019, is_active=True).first()
-        s.add(ListingSameCar(listing_id=twin.id, other_id=live.id, distance=0, computed_at=_now()))
+        # Одна группа «та же машина» (задача 98): снятая копия — ранг ниже.
+        live.car_group_id, live.car_group_rank = live.id, 0
+        twin.car_group_id, twin.car_group_rank = live.id, 1
         s.commit()
         levels = estimate_levels(s, brand_id=ids["brand"], model_id=ids["model"], year=2019)
     two, three = levels[1], levels[2]

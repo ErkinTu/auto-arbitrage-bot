@@ -15,6 +15,7 @@ uvicorn запущен с `--proxy-headers` и доверяет Caddy (`FORWARDE
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import math
 import threading
 import time
@@ -166,9 +167,32 @@ def policies(settings: Settings) -> dict[str, Policy]:
     }
 
 
+# IPv6: провайдер выдаёт абоненту целую подсеть /64 (2⁶⁴ адресов) — по отдельному
+# адресу лимит обходится сменой адреса внутри своей подсети. Ключ — сама /64.
+IPV6_KEY_PREFIX = 64
+
+
+def ip_key(host: str | None) -> str:
+    """Ключ лимитера по адресу клиента: IPv4 — как есть, IPv6 — его подсеть /64
+    (`2001:db8:1:2::/64`), IPv4 внутри IPv6 (`::ffff:1.2.3.4`) — как IPv4.
+    Не IP (`unknown`, имя тестового клиента) — строка как есть."""
+    if not host:
+        return "unknown"
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return str(address.ipv4_mapped)
+        return str(ipaddress.IPv6Network((address, IPV6_KEY_PREFIX), strict=False))
+    return str(address)
+
+
 def client_ip(scope: Scope) -> str:
+    """Ключ клиента для лимитов (и журнала): IP, у IPv6 — подсеть /64 (`ip_key`)."""
     client = scope.get("client")
-    return client[0] if client else "unknown"
+    return ip_key(client[0]) if client else "unknown"
 
 
 def is_ssr_without_visitor(scope: Scope, settings: Settings) -> bool:

@@ -162,20 +162,97 @@ def test_wrong_code_counts_attempts_then_burns(env) -> None:
     assert late.status_code == 400 and late.json()["detail"]["code"] == "code_expired"
 
 
-def test_new_code_replaces_previous(env) -> None:
+def _bad(*codes: str) -> str:
+    return next(c for c in ("000000", "111111", "222222", "333333") if c not in codes)
+
+
+def _verify(client, code: str, email: str = EMAIL, **kw):
+    return client.post("/api/v1/auth/email/verify", json={"email": email, "code": code, **kw})
+
+
+def test_last_three_codes_stay_valid_and_login_burns_all(env) -> None:
+    client, Factory, sent = env
+    codes = []
+    for _ in range(4):
+        _start(client)
+        codes.append(_code(sent[-1]))
+        _rewind_codes(Factory, 61)
+    with Factory() as s:
+        active = s.scalars(select(AuthCode).where(AuthCode.consumed_at.is_(None))).all()
+    assert len(active) == 3  # самый старый вытеснен
+    res = _verify(client, codes[1])  # не последний, но среди трёх действующих
+    assert res.status_code == 200, res.text
+    client.cookies.clear()
+    for code in (codes[2], codes[3]):
+        assert _verify(client, code).json()["detail"]["code"] == "code_expired"
+
+
+def test_attempts_window_is_shared_by_active_codes(env) -> None:
+    """Два действующих кода не дают 10 попыток: окно одно на адрес."""
+    client, Factory, sent = env
+    _start(client)
+    first = _code(sent[-1])
+    _rewind_codes(Factory, 61)
+    _start(client)
+    second = _code(sent[-1])
+    bad = _bad(first, second)
+    lefts = [_verify(client, bad).json()["detail"].get("attempts_left") for _ in range(5)]
+    assert lefts == [4, 3, 2, 1, 0]
+    for code in (first, second):  # исчерпание гасит все коды окна
+        assert _verify(client, code).json()["detail"]["code"] == "code_expired"
+
+
+def test_new_code_after_wrong_attempts_opens_fresh_window(env) -> None:
+    """Чужие неверные попытки не запирают владельца: новый код — новое окно, а
+    перебиравшиеся коды гаснут."""
     client, Factory, sent = env
     _start(client)
     old = _code(sent[-1])
     _rewind_codes(Factory, 61)
+    for _ in range(3):
+        _verify(client, _bad(old))
     _start(client)
     new = _code(sent[-1])
+    assert _verify(client, _bad(old, new)).json()["detail"]["attempts_left"] == 4
     if old != new:
-        res = client.post("/api/v1/auth/email/verify", json={"email": EMAIL, "code": old})
-        assert res.status_code == 400
-    assert client.post("/api/v1/auth/email/verify", json={"email": EMAIL, "code": new}).status_code == 200
+        assert _verify(client, old).status_code == 400
+    assert _verify(client, new).status_code == 200
 
 
-def test_resend_pause_and_hourly_limit(env) -> None:
+def test_attempt_is_counted_before_compare(env) -> None:
+    """Счётчик — условный UPDATE до сравнения: окно, исчерпанное параллельными
+    запросами, не пропустит даже верный код (лишняя догадка не проходит)."""
+    client, Factory, sent = env
+    _start(client)
+    good = _code(sent[-1])
+    with Factory() as s:  # «параллельные» запросы уже израсходовали все попытки
+        s.execute(update(AuthCode).values(attempts=get_settings().email_code_max_attempts))
+        s.commit()
+    res = _verify(client, good)
+    assert res.status_code == 400 and res.json()["detail"]["code"] == "too_many_attempts"
+    with Factory() as s:
+        assert s.scalar(select(AuthCode.consumed_at)) is not None  # окно погашено
+
+
+def test_code_and_ip_hashes_are_keyed(env, monkeypatch) -> None:
+    import hashlib
+
+    from app.services import email_login
+
+    client, Factory, sent = env
+    _start(client)
+    code = _code(sent[-1])
+    with Factory() as s:
+        row = s.scalar(select(AuthCode))
+    assert row.code_hash != hashlib.sha256(f"{EMAIL_NORM}:{code}".encode()).hexdigest()
+    assert row.ip_hash != hashlib.sha256(b"ip:testclient").hexdigest()
+    assert row.code_hash == email_login._code_hash(EMAIL_NORM, code)
+    # Ключ выведен из серверного секрета: другой секрет — другой хэш.
+    monkeypatch.setattr(get_settings(), "listing_token_key", "another-secret")
+    assert email_login._code_hash(EMAIL_NORM, code) != row.code_hash
+
+
+def test_resend_pause_and_pair_daily_limit(env) -> None:
     client, Factory, sent = env
     assert _start(client).status_code == 202
     again = _start(client)
@@ -183,11 +260,11 @@ def test_resend_pause_and_hourly_limit(env) -> None:
     assert 0 < int(again.headers["retry-after"]) <= 60
     for _ in range(4):
         _rewind_codes(Factory, 61)
-        limiter.reset()  # барьер в памяти (минутный) — проверяем часовой потолок в базе
+        limiter.reset()  # барьер в памяти (минутный) — проверяем потолок пары в базе
         assert _start(client).status_code == 202
     _rewind_codes(Factory, 61)
     limiter.reset()
-    over = _start(client)  # шестое письмо за час
+    over = _start(client)  # шестое письмо с того же IP на тот же адрес за сутки
     assert over.status_code == 429 and int(over.headers["retry-after"]) > 60
     assert len(sent) == 5
 
@@ -264,23 +341,88 @@ def test_expired_access_then_refresh_rotates(env) -> None:
     assert ok.status_code == 200 and ok.json()["role"] == "user"
 
 
-def test_refresh_race_is_tolerated_but_reuse_kills_session(env) -> None:
+def _refresh(client, token: str):
+    return client.post("/api/v1/auth/refresh", json={"refresh_token": token})
+
+
+def _bearer(client, tokens: dict):
+    return client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tokens['access_token']}"})
+
+
+def test_refresh_format_is_session_id_dot_secret(env) -> None:
     client, Factory, sent = env
     tokens = _login_email(client, sent, client_kind="app")["tokens"]
-    new = client.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]}).json()["tokens"]
-    # Параллельный запрос с тем же старым refresh сразу после ротации — не кража.
-    race = client.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
-    assert race.status_code == 401 and race.json()["detail"]["code"] == "refresh_rotated"
-    assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {new['access_token']}"}).status_code == 200
-    # Тот же старый refresh позже — его сохранил кто-то чужой: сессия закрыта целиком.
+    sid, _, secret = tokens["refresh_token"].partition(".")
     with Factory() as s:
-        s.execute(update(SiteSession).values(rotated_at=_now() - timedelta(minutes=5)))
-        s.commit()
-    reuse = client.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
-    assert reuse.json()["detail"]["code"] == "refresh_reused"
-    gone = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {new['access_token']}"})
-    assert gone.status_code == 401
-    assert client.post("/api/v1/auth/refresh", json={"refresh_token": new["refresh_token"]}).status_code == 401
+        assert s.scalar(select(SiteSession.id)) == int(sid) and secret
+    # Старый формат (без точки) — вход заново, сессию не трогаем.
+    old = _refresh(client, secret)
+    assert old.status_code == 401 and old.json()["detail"]["code"] == "invalid_token"
+    assert _refresh(client, f"x{sid}.{secret}").json()["detail"]["code"] == "invalid_token"
+    assert _bearer(client, tokens).status_code == 200
+
+
+def test_refresh_concurrent_rotation_loses_gracefully(env) -> None:
+    """Гонка: оба запроса прочли сессию до ротации — второй UPDATE не находит строку
+    с прежним секретом и получает `refresh_rotated`, сессия жива."""
+    from app.services.site_auth import TokenError, refresh_app_tokens
+
+    client, Factory, sent = env
+    tokens = _login_email(client, sent, client_kind="app")["tokens"]
+    sid = int(tokens["refresh_token"].split(".")[0])
+    with Factory() as slow:
+        stale = slow.get(SiteSession, sid)  # второй запрос уже прочёл строку (ещё старую)
+        with Factory() as fast:
+            new, _ = refresh_app_tokens(fast, tokens["refresh_token"])
+        with pytest.raises(TokenError) as err:
+            refresh_app_tokens(slow, tokens["refresh_token"])
+        assert stale is not None  # держим ссылку: иначе карта сессии перечитает строку
+    assert err.value.code == "refresh_rotated"
+    assert _refresh(client, new.refresh_token).status_code == 200
+
+
+def test_refresh_lost_response_is_retried_with_previous(env) -> None:
+    """Ответ ротации потерялся (новым поколением не пользовались) — прошлый refresh
+    ещё раз даёт пару; потерянная пара после этого недействительна."""
+    client, _, sent = env
+    tokens = _login_email(client, sent, client_kind="app")["tokens"]
+    lost = _refresh(client, tokens["refresh_token"]).json()["tokens"]  # ответ «не дошёл»
+    retry = _refresh(client, tokens["refresh_token"])
+    assert retry.status_code == 200
+    got = retry.json()["tokens"]
+    assert got["refresh_token"] != lost["refresh_token"]
+    assert _bearer(client, got).status_code == 200
+    assert _refresh(client, got["refresh_token"]).status_code == 200
+
+
+def test_refresh_reuse_after_new_generation_used_kills_session(env) -> None:
+    client, _, sent = env
+    tokens = _login_email(client, sent, client_kind="app")["tokens"]
+    new = _refresh(client, tokens["refresh_token"]).json()["tokens"]
+    assert _bearer(client, new).status_code == 200  # новое поколение в ходу
+    reuse = _refresh(client, tokens["refresh_token"])  # копия старого у кого-то ещё
+    assert reuse.status_code == 401 and reuse.json()["detail"]["code"] == "refresh_reused"
+    assert _bearer(client, new).status_code == 401
+    assert _refresh(client, new["refresh_token"]).status_code == 401
+
+
+def test_refresh_previous_after_next_refresh_kills_session(env) -> None:
+    """«Использовано» — ещё и следующим refresh: T0 → T1 → T2, потом T0 — кража."""
+    client, _, sent = env
+    t0 = _login_email(client, sent, client_kind="app")["tokens"]
+    t1 = _refresh(client, t0["refresh_token"]).json()["tokens"]
+    t2 = _refresh(client, t1["refresh_token"]).json()["tokens"]
+    assert _refresh(client, t0["refresh_token"]).json()["detail"]["code"] == "refresh_reused"
+    assert _refresh(client, t2["refresh_token"]).status_code == 401
+
+
+def test_refresh_unknown_secret_for_live_session_kills_it(env) -> None:
+    client, _, sent = env
+    tokens = _login_email(client, sent, client_kind="app")["tokens"]
+    sid = tokens["refresh_token"].split(".")[0]
+    forged = _refresh(client, f"{sid}.forged-secret")
+    assert forged.status_code == 401 and forged.json()["detail"]["code"] == "refresh_reused"
+    assert _refresh(client, tokens["refresh_token"]).status_code == 401
 
 
 def test_app_logout_with_bearer(env) -> None:
@@ -417,3 +559,216 @@ def test_admin_rights_expire_but_session_stays(env) -> None:
         s.commit()
     stale = client.get("/api/v1/auth/me").json()
     assert stale["role"] == "subscriber" and stale["reauth_required"] is True
+
+
+# --- лимиты писем: пара (адрес, IP), адрес, отдельные счётчики link -----------------
+
+
+def _svc_start(Factory, email: str, ip: str, **kw):
+    from app.services import email_login
+
+    with Factory() as s:
+        return email_login.start(s, email, ip=ip, **kw)
+
+
+def test_pair_limit_does_not_lock_owner_out(env, monkeypatch) -> None:
+    """Чужой IP выбрал свой лимит на адрес — владелец со своего IP всё ещё получает код."""
+    from app.services import email_login
+
+    _, Factory, _ = env
+    monkeypatch.setattr(get_settings(), "email_resend_seconds", 0)
+    for _ in range(5):
+        _svc_start(Factory, EMAIL, "10.0.0.1")
+    with pytest.raises(email_login.EmailLoginError) as err:
+        _svc_start(Factory, EMAIL, "10.0.0.1")
+    assert err.value.code == "too_many_requests" and err.value.retry_after > 60
+    assert _svc_start(Factory, EMAIL, "10.0.0.2").email == EMAIL_NORM
+
+
+def test_address_daily_cap_across_ips(env, monkeypatch) -> None:
+    from app.services import email_login
+
+    _, Factory, _ = env
+    monkeypatch.setattr(get_settings(), "email_resend_seconds", 0)
+    monkeypatch.setattr(get_settings(), "email_sends_per_day", 3)
+    for n in range(3):
+        _svc_start(Factory, EMAIL, f"10.0.1.{n}")
+    with pytest.raises(email_login.EmailLoginError):
+        _svc_start(Factory, EMAIL, "10.0.1.9")
+
+
+def test_link_counters_are_separate_from_login(env) -> None:
+    client, Factory, sent = env
+    _tg_user(Factory, 700)
+    _login_tg(client, Factory, 700)
+    assert _start(client).status_code == 202  # код входа на этот адрес
+    linked = _start(client, purpose="link")  # сразу же — пауза повтора у link своя
+    assert linked.status_code == 202
+    res = _verify(client, _code(sent[-1]), purpose="link")
+    assert res.status_code == 200 and res.json()["user"]["methods"] == ["telegram", "email"]
+
+
+# --- привязка Telegram: одна почта на аккаунт, Telegram админа ------------------------
+
+
+def _tg_link(client, Factory, tg: int):
+    started = client.post("/api/v1/auth/tg/start", json={"link": True}).json()
+    nonce = site_tg_login.parse_nonce(started["bot_url"].split("start=", 1)[1])
+    with Factory() as s:
+        prompt = site_tg_login.claim(s, nonce, tg)
+    if isinstance(prompt, str):
+        return prompt, client.post("/api/v1/auth/tg/poll", json={"poll_token": started["poll_token"]})
+    with Factory() as s:
+        site_tg_login.answer(s, prompt.request_id, tg, started["code"])
+    return prompt, client.post("/api/v1/auth/tg/poll", json={"poll_token": started["poll_token"]})
+
+
+def test_link_telegram_refused_when_telegram_has_its_own_email(env) -> None:
+    client, Factory, sent = env
+    uid = _tg_user(Factory, 800)
+    with Factory() as s:
+        s.add(UserIdentity(user_id=uid, kind="email", value="old@example.com", verified_at=_now()))
+        s.commit()
+    email_account = _login_email(client, sent)["user"]["id"]
+    prompt, res = _tg_link(client, Factory, 800)
+    assert prompt.is_link and prompt.link_email == "i***@example.com"
+    assert res.status_code == 409
+    detail = res.json()["detail"]
+    assert detail["code"] == "email_already_linked" and "o***@example.com" in detail["message"]
+    with Factory() as s:  # ничего не слилось: у каждого аккаунта своя почта
+        assert s.get(BotUser, email_account) is not None
+        emails = {row.user_id: row.value for row in s.scalars(select(UserIdentity)).all()}
+    assert emails == {uid: "old@example.com", email_account: EMAIL_NORM}
+
+
+def test_admin_telegram_cannot_be_linked(env) -> None:
+    client, Factory, sent = env
+    _tg_user(Factory, 801, is_superuser=True)
+    _login_email(client, sent)
+    prompt, res = _tg_link(client, Factory, 801)
+    assert prompt == "admin_link"
+    assert res.status_code == 409 and res.json()["detail"]["code"] == "admin_link_forbidden"
+
+
+def test_one_email_per_account_enforced_by_db(env) -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    _, Factory, _ = env
+    uid = _tg_user(Factory, 802)
+    with Factory() as s:
+        s.add(UserIdentity(user_id=uid, kind="email", value="a@example.com", verified_at=_now()))
+        s.add(UserIdentity(user_id=uid, kind="email", value="b@example.com", verified_at=_now()))
+        with pytest.raises(IntegrityError):
+            s.commit()
+
+
+def test_attach_email_owned_by_bare_account_replaces_own_email(env) -> None:
+    """У Telegram-аккаунта была почта A, он подтверждает почту B «пустого» аккаунта:
+    слияние не даёт двух почт (прежняя удаляется до переноса)."""
+    client, Factory, sent = env
+    bare = _login_email(client, sent, email="b@example.com")["user"]["id"]
+    client.cookies.clear()
+    uid = _tg_user(Factory, 803)
+    with Factory() as s:
+        s.add(UserIdentity(user_id=uid, kind="email", value="a@example.com", verified_at=_now()))
+        s.commit()
+    _login_tg(client, Factory, 803)
+    _rewind_codes(Factory, 61)
+    _start(client, "b@example.com", purpose="link")
+    res = _verify(client, _code(sent[-1]), email="b@example.com", purpose="link")
+    assert res.status_code == 200 and res.json()["user"]["email"] == "b@example.com"
+    with Factory() as s:
+        assert s.get(BotUser, bare) is None
+        assert s.scalars(select(UserIdentity.value).where(UserIdentity.user_id == uid)).all() == ["b@example.com"]
+
+
+# --- нормализация почты, письмо, аккаунт без Telegram, админка ------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("  Ivan.Petrov@Example.COM ", "ivan.petrov@example.com"),
+        ("a+tag@gmail.com", "a+tag@gmail.com"),
+        ("user@пример.рф", "user@xn--e1afmkfd.xn--p1ai"),
+        ("a@example.com.", "a@example.com"),
+        ("a,b@example.com", None),
+        ("a;b@example.com", None),
+        ("<a>@example.com", None),
+        ('"a"@example.com', None),
+        ("a(b)@example.com", None),
+        ("a b@example.com", None),
+        ("a..b@example.com", None),
+        ("a@b@example.com", None),
+        ("a@localhost", None),
+        ("a@-bad.com", None),
+    ],
+)
+def test_normalize_email(raw, expected) -> None:
+    from app.services.accounts import normalize_email
+
+    assert normalize_email(raw) == expected
+
+
+def test_smtp_recipient_is_explicit(monkeypatch) -> None:
+    import smtplib
+
+    from app.services import mailer as real_mailer
+
+    calls = []
+
+    class FakeSMTP:
+        def __init__(self, *a, **kw) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc) -> None:
+            return None
+
+        def starttls(self, **kw) -> None:
+            pass
+
+        def login(self, *a) -> None:
+            pass
+
+        def send_message(self, msg, from_addr=None, to_addrs=None) -> None:
+            calls.append(to_addrs)
+
+    settings = get_settings()
+    for key, value in {"mail_backend": "smtp", "smtp_host": "smtp.test", "mail_from": "S <no-reply@site.test>",
+                       "smtp_username": ""}.items():
+        monkeypatch.setattr(settings, key, value)
+    monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+    assert real_mailer.send(real_mailer.Mail(to="a@example.com", subject="s", text="t"))
+    assert calls == [["a@example.com"]]
+
+
+def test_email_only_account_stays_inactive_on_paid_access_trial_lifetime(env) -> None:
+    from app.services.plans import ORIGIN_PAYMENT
+    from app.services.lifetime import grant_lifetime_access
+    from app.services.subscription import extend_paid_access
+    from app.services.trial import start_trial
+
+    client, Factory, sent = env
+    uid = _login_email(client, sent)["user"]["id"]
+    with Factory() as s:
+        user = s.get(BotUser, uid)
+        extend_paid_access(s, user, 7, tier="full", origin=ORIGIN_PAYMENT)
+        start_trial(s, user, days=3)
+        grant_lifetime_access(s, user)
+        s.commit()
+        assert user.is_active is False  # «чата нет» — бот и worker такому не пишут
+        tg = BotUser(telegram_id=900, is_active=False)
+        s.add(tg)
+        s.flush()
+        extend_paid_access(s, tg, 7, tier="full", origin=ORIGIN_PAYMENT)
+        assert tg.is_active is True
+
+
+def test_admin_me_accepts_account_without_telegram() -> None:
+    from app.schemas import AdminMe
+
+    me = AdminMe(telegram_id=None, username=None, first_name=None, session_expires_at=_now())
+    assert me.telegram_id is None

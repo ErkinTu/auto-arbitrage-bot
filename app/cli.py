@@ -796,6 +796,12 @@ def command_preview_cards(args: argparse.Namespace) -> None:
     if not args.send:
         print(f"\nСухой прогон, {len(notes)} карточк(и). Отправить в чат {args.chat_id}: --send")
         return
+    from app.services import shown_listings
+
+    # Кнопки под карточками работают только для показанного (handlers._button_listing).
+    with SessionLocal() as session:
+        shown_listings.mark_shown(session, args.chat_id, [note.listing_id for note in notes])
+        session.commit()
     sent = asyncio.run(_send_preview_cards(notes, rich_cards=args.count))
     print(f"\nОтправлено сообщений: {sent}")
 

@@ -383,6 +383,22 @@ def run_lalafo_maintenance() -> None:
         )
 
 
+def prune_shown_listings_if_due(last_run_date: date | None) -> date | None:
+    """Раз в локальные сутки: забыть показы витрины старше 90 дней
+    (`services/shown_listings.py`). Возвращает дату запуска."""
+    from app.services import shown_listings
+
+    today = local_now(get_settings().scheduler_timezone).date()
+    if last_run_date == today:
+        return None
+    with SessionLocal() as session:
+        removed = shown_listings.prune_shown(session)
+        session.commit()
+    if removed:
+        logger.info("bot shown listings: pruned %s rows older than %s days", removed, shown_listings.SHOWN_RETENTION_DAYS)
+    return today
+
+
 def send_renewal_reminders_if_due(last_run_date: date | None) -> date | None:
     """Раз в локальные сутки: напоминает подписчикам об истечении.
 
@@ -686,6 +702,7 @@ def main() -> None:
     last_maintenance_date: date | None = None
     last_mashina_label_date: date | None = None
     last_reminder_date: date | None = None
+    last_shown_prune_date: date | None = None
     from app.services import parser_alert
 
     alert_state = parser_alert.AlertState()
@@ -710,12 +727,8 @@ def main() -> None:
                 last_maintenance_date = ran_date
         except Exception:
             logger.exception("lalafo maintenance failed")
-        try:
-            rebuilt_at = rebuild_stats_if_due(last_rebuild_at)
-            if rebuilt_at is not None:
-                last_rebuild_at = rebuilt_at
-        except Exception:
-            logger.exception("stats rebuild failed")
+        # Группы «та же машина» — ДО статистики: средняя цена берёт одну копию на машину
+        # (`same_car.one_per_car`), и свежие группы должны попасть в этот же пересчёт.
         try:
             same_car_at = same_car_if_due(last_same_car_at)
             if same_car_at is not None:
@@ -723,11 +736,23 @@ def main() -> None:
         except Exception:
             logger.exception("same car rebuild failed")
         try:
+            rebuilt_at = rebuild_stats_if_due(last_rebuild_at)
+            if rebuilt_at is not None:
+                last_rebuild_at = rebuilt_at
+        except Exception:
+            logger.exception("stats rebuild failed")
+        try:
             reminded_date = send_renewal_reminders_if_due(last_reminder_date)
             if reminded_date is not None:
                 last_reminder_date = reminded_date
         except Exception:
             logger.exception("subscription renewal reminders failed")
+        try:
+            pruned_date = prune_shown_listings_if_due(last_shown_prune_date)
+            if pruned_date is not None:
+                last_shown_prune_date = pruned_date
+        except Exception:
+            logger.exception("pruning bot shown listings failed")
         try:
             send_trial_paywall_notices()
         except Exception:

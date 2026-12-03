@@ -18,28 +18,37 @@
 за $X» — главное, что метка даёт. Новые (< 1000 км) не хэшируются вовсе.
 Пересчёт целиком (несколько тысяч пар) — раз в `SAME_CAR_REBUILD_MINUTES`.
 
-**Группы (задача 98, решение владельца 23.11/25.11 — копии скрывать):** связные пары
-(в т. ч. через снятую копию) — одна машина, `listings.car_group_id` = id представителя.
-Представитель — активная копия, где данных больше (`data_score`: пробег, объём, КПП,
-привод, кузов, руль, растаможка, фото, описание, телефон), при равенстве — свежее
-обновлённая. Лента, «Лучшее», счётчики и гистограммы фильтров, средняя цена — только
-представитель (`one_per_car`); копии открываются по ссылке, на странице авто — блок
+**Группы (задача 98, решение владельца 23.11/25.11 — копии скрывать; доработка по ревью
+03.12):** связные пары (в т. ч. через снятую копию) — одна машина: `listings.car_group_id`
+(= наименьший id группы, ключ) и `car_group_rank` (0 — лучшая копия: в продаже, с
+правдоподобной ценой, годная для аналитики, не выброс, уже видна в ленте; затем больше
+данных — `data_score`, свежее, id). Скрытие — «лучшая среди подходящих» (`one_per_car`):
+копия видна, если в её группе нет копии с меньшим рангом, ПРОХОДЯЩЕЙ ТЕ ЖЕ УСЛОВИЯ
+(лента + фильтр запроса, выборка статистики…). Так машина не пропадает ни под фильтром,
+под который подошла только копия (source=lalafo, цена, город), ни когда лучшую копию сняли
+или её цену пометили выбросом. Копии открываются по ссылке, на странице авто — блок
 «та же машина» со всей группой. Ничего не удаляем.
+
+Склейка осторожная: группа больше `MAX_GROUP_SIZE` — не скрываем никого (цепочка
+A~B~C~D~E скорее склад/шаблон, чем одна машина; пары для «та же машина» остаются); два
+АКТИВНЫХ объявления одного источника с разными телефонами (оба хэша известны) — не пара:
+один продавец не держит одну машину дважды с разных номеров на одном сайте.
 """
 
 from __future__ import annotations
 
 import logging
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from itertools import combinations
 
-from sqlalchemy import delete, func, insert, or_, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy import delete, exists, func, insert, or_, select, update
+from sqlalchemy.orm import Session, aliased
 
 from app.core.config import get_settings
 from app.models.entities import Listing, ListingPhotoHash, ListingSameCar
+from app.services.normalizer import MAX_PLAUSIBLE_PRICE_USD, MIN_PLAUSIBLE_PRICE_USD
 from app.services.photo_hashes import distance, is_informative
 
 logger = logging.getLogger(__name__)
@@ -47,6 +56,8 @@ logger = logging.getLogger(__name__)
 WINDOW_DAYS = 90
 GENERIC_FRAME_LISTINGS = 5
 MAX_MATCHES = 5
+# Группа больше — не скрываем (car_group_id NULL у всех её членов), см. docstring.
+MAX_GROUP_SIZE = 4
 MILEAGE_ABS_KM = 5000
 MILEAGE_REL = 0.10
 
@@ -58,6 +69,10 @@ class Item:
     fuel: str | None
     km: int | None
     hashes: tuple[int, ...]
+    # Для правила «разные телефоны одного источника» (необязательные — старые вызовы).
+    source_id: int | None = None
+    active: bool = False
+    phone: str | None = None
 
 
 def _fuel_ok(a: str | None, b: str | None) -> bool:
@@ -68,6 +83,15 @@ def _km_ok(a: int | None, b: int | None) -> bool:
     if a is None or b is None:
         return True
     return abs(a - b) <= max(MILEAGE_ABS_KM, MILEAGE_REL * max(a, b))
+
+
+def _phones_conflict(a: Item, b: Item) -> bool:
+    """Два активных объявления одного источника с разными известными номерами — разные
+    продавцы, не одна машина (один снимок из каталога/салона у двух частников)."""
+    return (
+        a.active and b.active and a.source_id is not None and a.source_id == b.source_id
+        and a.phone is not None and b.phone is not None and a.phone != b.phone
+    )
 
 
 def match_pairs(items: list[Item], max_distance: int) -> dict[tuple[int, int], int]:
@@ -82,12 +106,12 @@ def match_pairs(items: list[Item], max_distance: int) -> dict[tuple[int, int], i
     for item in items:
         frames = tuple(h for h in item.hashes if is_informative(h) and h not in generic)
         if frames:
-            blocks[item.block].append(Item(item.id, item.block, item.fuel, item.km, frames))
+            blocks[item.block].append(replace(item, hashes=frames))
 
     pairs: dict[tuple[int, int], int] = {}
     for members in blocks.values():
         for a, b in combinations(members, 2):
-            if not (_fuel_ok(a.fuel, b.fuel) and _km_ok(a.km, b.km)):
+            if not (_fuel_ok(a.fuel, b.fuel) and _km_ok(a.km, b.km)) or _phones_conflict(a, b):
                 continue
             best = min(distance(x, y) for x in a.hashes for y in b.hashes)
             if best <= max_distance:
@@ -104,6 +128,7 @@ def load_items(session: Session, now: datetime) -> list[Item]:
         select(
             Listing.id, Listing.brand_id, Listing.car_model_id, Listing.year,
             Listing.fuel_group, Listing.mileage_km, ListingPhotoHash.hashes,
+            Listing.source_id, Listing.is_active, Listing.seller_phone_hash,
         )
         .join(ListingPhotoHash, ListingPhotoHash.listing_id == Listing.id)
         .where(
@@ -116,15 +141,25 @@ def load_items(session: Session, now: datetime) -> list[Item]:
         )
     ).all()
     return [
-        Item(lid, (brand, model, year), fuel, km, tuple(int(h) for h in hashes or ()))
-        for lid, brand, model, year, fuel, km, hashes in rows
+        Item(lid, (brand, model, year), fuel, km, tuple(int(h) for h in hashes or ()), source_id, bool(active), phone)
+        for lid, brand, model, year, fuel, km, hashes, source_id, active, phone in rows
     ]
 
 
-def one_per_car():
-    """Условие «одна машина — один голос»: объявление без группы или представитель своей
-    группы. Для ленты, «Лучшего», счётчиков, гистограмм и средней цены (задача 98)."""
-    return or_(Listing.car_group_id.is_(None), Listing.car_group_id == Listing.id)
+def one_per_car(conditions_for, outer=Listing):
+    """«Одна машина — одна карточка/один голос», лучшая копия среди подходящих (задача 98).
+
+    `conditions_for(alias)` — условия выборки (лента + фильтр запроса, выборка статистики…),
+    построенные для таблицы-алиаса: они же применяются к соседям по группе. Объявление
+    видно, если в его группе нет копии с меньшим `car_group_rank`, которая тоже проходит
+    эти условия. Без группы (`car_group_id IS NULL`) — равенство в подзапросе не выполнится,
+    объявление видно всегда. Индекс — частичный `ix_listings_car_group`."""
+    other = aliased(Listing)
+    return ~exists().where(
+        other.car_group_id == outer.car_group_id,
+        other.car_group_rank < outer.car_group_rank,
+        *conditions_for(other),
+    )
 
 
 def clusters(pairs) -> list[set[int]]:
@@ -165,51 +200,87 @@ def _fresh_key(listing: Listing) -> datetime:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-def pick_representative(members: list[Listing]) -> Listing | None:
-    """Активная копия с наибольшим `data_score`, при равенстве — свежее обновлённая. Нет
-    активных — None (группа целиком снята, скрывать нечего)."""
-    active = [m for m in members if m.is_active]
-    if not active:
-        return None
-    return max(active, key=lambda m: (data_score(m), _fresh_key(m), m.id))
+def _good_copy(listing: Listing, now: datetime) -> bool:
+    """Копия, которую можно показывать в ленте и считать в средней: в продаже, цена
+    правдоподобная, годна для аналитики, не выброс когорты, уже раскрыта в ленте."""
+    price = listing.current_price_usd
+    feed_at = listing.feed_at
+    if feed_at is not None and feed_at.tzinfo is None:
+        feed_at = feed_at.replace(tzinfo=timezone.utc)
+    return bool(
+        listing.is_active
+        and price is not None
+        and MIN_PLAUSIBLE_PRICE_USD <= price <= MAX_PLAUSIBLE_PRICE_USD
+        and listing.analytics_eligible
+        and not listing.price_suspect
+        and (feed_at is None or feed_at <= now)
+    )
 
 
-def regroup(session: Session, pairs) -> dict[str, int]:
-    """Записать `car_group_id` по парам. Меняет только строки, где группа изменилась;
-    `updated_at` объявления не трогает (это служебная метка, а не правка объявления)."""
-    groups = clusters(pairs)
-    wanted: dict[int, int] = {}
+def rank_members(members: list[Listing], now: datetime | None = None) -> list[Listing]:
+    """Копии группы от лучшей к худшей: годная (`_good_copy`), больше данных, свежее, id."""
+    now = now or datetime.now(timezone.utc)
+    return sorted(members, key=lambda m: (_good_copy(m, now), data_score(m), _fresh_key(m), m.id), reverse=True)
+
+
+def pick_representative(members: list[Listing], now: datetime | None = None) -> Listing | None:
+    """Лучшая копия группы (ранг 0); None — группа целиком снята."""
+    ranked = [m for m in rank_members(members, now) if m.is_active]
+    return ranked[0] if ranked else None
+
+
+def regroup(session: Session, pairs, *, now: datetime | None = None) -> dict[str, int]:
+    """Записать `car_group_id`/`car_group_rank` по парам. Меняет только строки, где что-то
+    изменилось; `updated_at` объявления не трогает (служебная метка, а не правка).
+
+    Группа больше `MAX_GROUP_SIZE` не скрывается: её члены остаются без группы."""
+    now = now or datetime.now(timezone.utc)
+    all_groups = clusters(pairs)
+    groups = [g for g in all_groups if len(g) <= MAX_GROUP_SIZE]
     ids = [x for g in groups for x in g]
     by_id: dict[int, Listing] = {}
     for chunk in range(0, len(ids), 1000):
         for row in session.scalars(select(Listing).where(Listing.id.in_(ids[chunk : chunk + 1000]))):
             by_id[row.id] = row
+    wanted: dict[int, tuple[int, int]] = {}
     hidden = 0
     for group in groups:
-        rep = pick_representative([by_id[x] for x in group if x in by_id])
-        if rep is None:
+        members = [by_id[x] for x in group if x in by_id]
+        if len(members) < 2:
             continue
-        for x in group:
-            wanted[x] = rep.id
-        hidden += sum(1 for x in group if x != rep.id and by_id.get(x) is not None and by_id[x].is_active)
-    current = dict(session.execute(select(Listing.id, Listing.car_group_id).where(Listing.car_group_id.is_not(None))).all())
-    changes: dict[int | None, list[int]] = defaultdict(list)
-    for x, rep_id in wanted.items():
-        if current.get(x) != rep_id:
-            changes[rep_id].append(x)
+        group_id = min(m.id for m in members)
+        for rank, member in enumerate(rank_members(members, now)):
+            wanted[member.id] = (group_id, rank)
+        hidden += max(0, sum(1 for m in members if m.is_active) - 1)
+    current = {
+        lid: (gid, rank)
+        for lid, gid, rank in session.execute(
+            select(Listing.id, Listing.car_group_id, Listing.car_group_rank).where(Listing.car_group_id.is_not(None))
+        ).all()
+    }
+    changes: dict[tuple[int | None, int | None], list[int]] = defaultdict(list)
+    for x, value in wanted.items():
+        if current.get(x) != value:
+            changes[value].append(x)
     for x in current:
         if x not in wanted:
-            changes[None].append(x)
-    for rep_id, members in changes.items():
+            changes[(None, None)].append(x)
+    for (group_id, rank), members in changes.items():
         for chunk in range(0, len(members), 1000):
             session.execute(
                 update(Listing)
                 .where(Listing.id.in_(members[chunk : chunk + 1000]))
-                .values(car_group_id=rep_id, updated_at=Listing.updated_at)
+                .values(car_group_id=group_id, car_group_rank=rank, updated_at=Listing.updated_at)
                 .execution_options(synchronize_session=False)
             )
-    return {"groups": len({v for v in wanted.values()}), "hidden": hidden,
-            "changed": sum(len(m) for m in changes.values())}
+    sizes = Counter(len(g) for g in all_groups)
+    return {
+        "groups": len({g for g, _ in wanted.values()}),
+        "hidden": hidden,
+        "changed": sum(len(m) for m in changes.values()),
+        "too_big": sum(1 for g in all_groups if len(g) > MAX_GROUP_SIZE),
+        "sizes": dict(sorted(sizes.items())),
+    }
 
 
 def rebuild(session: Session, *, now: datetime | None = None) -> dict[str, int]:
@@ -224,7 +295,7 @@ def rebuild(session: Session, *, now: datetime | None = None) -> dict[str, int]:
     session.execute(delete(ListingSameCar))
     if rows:
         session.execute(insert(ListingSameCar), rows)
-    grouped = regroup(session, pairs.keys())
+    grouped = regroup(session, pairs.keys(), now=now)
     session.commit()
     stats = {"listings": len(items), "pairs": len(pairs), "marked": len({r["listing_id"] for r in rows}), **grouped}
     logger.info("same car rebuilt: %s", stats)
