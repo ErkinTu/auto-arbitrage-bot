@@ -31,6 +31,7 @@ from app.models import (
     RawPayload,
     Source,
 )
+from app.services import public_ids
 from app.services.sources import listing_public_url
 from app.services.vehicle_summary import _extract_image_url
 
@@ -52,6 +53,16 @@ SORTS = {
 
 def _aware(value: datetime | None) -> datetime | None:
     return value.replace(tzinfo=timezone.utc) if value is not None and value.tzinfo is None else value
+
+
+def listing_id_from_query(query: str) -> int | None:
+    """id объявления из строки поиска админки: токен (`k7Xq2pLm9Za`) или ссылка сайта
+    с ним (`https://…/car/k7Xq2pLm9Za?x=1`). None — не токен."""
+    text = query.strip()
+    if "/car/" in text:
+        text = text.split("/car/", 1)[1]
+    text = text.split("?", 1)[0].split("#", 1)[0].strip("/ ")
+    return public_ids.decode_token(text)
 
 
 def _conditions(
@@ -101,13 +112,16 @@ def _conditions(
         conditions.append(Listing.city.ilike(f"%{city.strip()}%"))
     if query:
         needle = f"%{query.strip()}%"
-        conditions.append(
-            or_(
-                Listing.title.ilike(needle),
-                Listing.external_id.ilike(needle),
-                Listing.source_model_text.ilike(needle),
-            )
-        )
+        matches = [
+            Listing.title.ilike(needle),
+            Listing.external_id.ilike(needle),
+            Listing.source_model_text.ilike(needle),
+        ]
+        # Жалоба приходит со ссылкой сайта: `/car/<токен>` или сам токен → это объявление.
+        token_id = listing_id_from_query(query)
+        if token_id is not None:
+            matches.append(Listing.id == token_id)
+        conditions.append(or_(*matches))
 
     return conditions
 
@@ -161,6 +175,7 @@ def list_listings(
     items = [
         {
             "id": listing.id,
+            "token": public_ids.encode(listing.id),
             "title": _title(listing, brand_name, model_name),
             "price_usd": float(listing.current_price_usd) if listing.current_price_usd else None,
             "year": listing.year,
@@ -236,6 +251,7 @@ def get_listing(session: Session, listing_id: int) -> dict:
 
     return {
         "id": listing.id,
+        "token": public_ids.encode(listing.id),
         "title": _title(listing, brand_name, model_name),
         "raw_title": listing.title,
         "brand": brand_name,

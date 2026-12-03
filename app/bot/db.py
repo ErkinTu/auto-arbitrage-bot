@@ -46,6 +46,7 @@ from app.models import (
     UserEvent,
     UserFilter,
 )
+from app.services import shown_listings
 from app.services.blocklist import (
     KIND_BRAND,
     KIND_CITY,
@@ -66,9 +67,13 @@ from app.services.events import (
     EVENT_PAYMENT_CREATED,
     EVENT_RESUMED,
     EVENT_START,
+    EVENT_START_LINK,
     log_event,
 )
-from app.services.filter_presets import base_preset, find_preset
+from app.services.filter_brands import pack_brand_ids, unpack_brand_ids
+from app.services.filter_models import filter_model_pairs, group_models_by_brand
+from app.services.filter_presets import base_preset, find_preset, load_brand_groups
+from app.services import lifetime
 from app.services.plans import TIER_FULL, effective_tier, find_plan
 from app.services.referral import (
     ReferralStats,
@@ -77,6 +82,8 @@ from app.services.referral import (
     parse_deep_link,
     referral_stats,
 )
+from app.services.start_source import parse_source
+from app.services.phones import phone_hash
 from app.services.subscription import is_subscription_active
 from app.services.trial import is_trial_active, start_trial, trial_used
 
@@ -118,6 +125,18 @@ class FilterLimitError(Exception):
         super().__init__(f"filter limit reached: {used}/{limit}")
 
 
+class StaleFilterError(Exception):
+    """Фильтр изменили в другом месте (бот ↔ сайт) после того, как его открыли.
+
+    Сайт присылает `updated_at` того фильтра, что показывал человеку: молча
+    затереть правку из бота хуже, чем попросить обновить страницу.
+    """
+
+    def __init__(self, filter_id: int) -> None:
+        self.filter_id = filter_id
+        super().__init__(f"filter {filter_id} changed elsewhere")
+
+
 class DuplicateFilterError(Exception):
     """Такой же фильтр у пользователя уже есть.
 
@@ -144,6 +163,16 @@ class ModelDTO:
 
 
 @dataclass(slots=True)
+class FilterModelDTO:
+    """Выбранная модель фильтра с маркой — для панели, подписи и сайта."""
+
+    brand_id: int
+    id: int
+    name: str
+    brand_name: str
+
+
+@dataclass(slots=True)
 class FilterDTO:
     id: int
     brand_name: str | None  # None = любая марка
@@ -157,11 +186,34 @@ class FilterDTO:
     skip_foreign: bool
     region: str | None
     brand_group: str | None = None
+    price_min_usd: float | None = None
+    below_market_min_usd: int | None = None
     max_age_years: int | None = None
     fuel_groups: str | None = None  # 'hybrid,electric'; None = все типы
     # id — для панели редактирования (предзаполнить выбор марки/модели).
     brand_id: int | None = None
     car_model_id: int | None = None
+    # Несколько марок (services/filter_brands.py): id и имена в одном порядке.
+    # У legacy-группы сюда разворачиваются её марки — при правке группа
+    # сохраняется уже как набор марок.
+    brand_ids: tuple[int, ...] = ()
+    brand_names: tuple[str, ...] = ()
+    # Версия строки для сайта (защита от одновременной правки в боте и на сайте).
+    updated_at: datetime | None = None
+    # Модели (задача 102): пары «марка → модель», у legacy — одна из car_model_id.
+    # Порядок — по марке, затем по имени модели.
+    models: tuple[FilterModelDTO, ...] = ()
+    car_model_ids: str | None = None
+
+    def models_by_brand(self) -> list[tuple[str, list[str]]]:
+        """(марка, её модели) в порядке марок фильтра — для `format_filter_line`."""
+        if self.brand_ids:
+            brands = list(zip(self.brand_ids, self.brand_names))
+        elif self.brand_id is not None:
+            brands = [(self.brand_id, self.brand_name or "")]
+        else:
+            brands = []
+        return group_models_by_brand(brands, [(m.brand_id, m.brand_name, m.name) for m in self.models])
 
 
 def _utcnow() -> datetime:
@@ -274,6 +326,8 @@ class SubscriptionInfo:
     schedule: tuple[ScheduleEntry, ...] = ()
     full_speed_from: datetime | None = None
     paused_at: datetime | None = None
+    # Номер места «Основателя» (пожизненный доступ); None — места нет.
+    lifetime_seat_no: int | None = None
 
 
 def get_subscription_info(telegram_id: int) -> SubscriptionInfo | None:
@@ -297,7 +351,33 @@ def get_subscription_info(telegram_id: int) -> SubscriptionInfo | None:
             schedule=tuple(entries),
             full_speed_from=full_speed_starts_at(entries),
             paused_at=user.paused_at,
+            lifetime_seat_no=seat.seat_no if (seat := lifetime.active_seat(session, user.id)) else None,
         )
+
+
+def lifetime_sale_snapshot() -> lifetime.SaleState:
+    """Состояние продажи мест «Основатель» — для кнопки и экрана /subscribe."""
+    with SessionLocal() as session:
+        return lifetime.sale_state(session)
+
+
+def create_lifetime_payment(telegram_id: int) -> lifetime.LifetimeDraft:
+    """Резерв места + pending-платёж (цена — из этапа, НЕ из кнопки)."""
+    with SessionLocal() as session:
+        user = session.scalar(select(BotUser).where(BotUser.telegram_id == telegram_id))
+        if user is None:
+            raise LookupError(f"bot user {telegram_id} is not registered")
+        draft = lifetime.reserve_seat(session, user)
+        session.commit()
+        return draft
+
+
+def lifetime_join_allowed(telegram_id: int) -> bool:
+    """Заявка в группу основателей: одобрять только владельцев места."""
+    with SessionLocal() as session:
+        allowed = lifetime.may_join_group(session, telegram_id)
+        session.commit()
+        return allowed
 
 
 @dataclass(slots=True)
@@ -497,8 +577,13 @@ def _handle_start_once(
             )
             is None
         )
+        source = parse_source(deep_link_payload)
         if first_start:
-            log_event(session, user.id, EVENT_START)
+            log_event(session, user.id, EVENT_START, {"source": source} if source else None)
+            if source and user.start_source is None:
+                user.start_source = source
+        if source:
+            log_event(session, user.id, EVENT_START_LINK, {"source": source, "first": first_start})
 
         referrer_attached = False
         code = parse_deep_link(deep_link_payload)
@@ -654,6 +739,26 @@ def list_models(brand_id: int) -> list[ModelDTO]:
         return [ModelDTO(id=model.id, name=model.name) for model in models]
 
 
+@dataclass(slots=True)
+class CatalogModelDTO:
+    brand_id: int
+    id: int
+    name: str
+
+
+def list_catalog_models() -> list[CatalogModelDTO]:
+    """Все модели марок бота — для поиска текстом в панели фильтра (задача 102 п.4)."""
+    allowed = get_settings().allowed_brand_list
+    with SessionLocal() as session:
+        rows = session.execute(
+            select(CarModel.brand_id, CarModel.id, CarModel.name)
+            .join(Brand, Brand.id == CarModel.brand_id)
+            .where(Brand.name.in_(allowed))
+            .order_by(CarModel.name)
+        ).all()
+        return [CatalogModelDTO(brand_id=row[0], id=row[1], name=row[2]) for row in rows]
+
+
 def _filter_signature(user_filter: UserFilter) -> tuple:
     """Значимые поля фильтра — для сравнения «это тот же самый фильтр».
 
@@ -673,12 +778,44 @@ def _filter_signature(user_filter: UserFilter) -> tuple:
         user_filter.brand_group,
         user_filter.max_age_years,
         user_filter.fuel_groups,
+        user_filter.brand_ids,
+        float(user_filter.price_min_usd) if user_filter.price_min_usd is not None else None,
+        user_filter.below_market_min_usd,
+        user_filter.car_model_ids,
     )
+
+
+def _filter_models(session, user_filter: UserFilter) -> tuple[FilterModelDTO, ...]:
+    pairs = filter_model_pairs(user_filter)
+    if not pairs:
+        return ()
+    rows = session.execute(
+        select(CarModel.id, CarModel.name, CarModel.brand_id, Brand.name)
+        .join(Brand, Brand.id == CarModel.brand_id)
+        .where(CarModel.id.in_({model_id for _, model_id in pairs}))
+    ).all()
+    found = {row[0]: row for row in rows}
+    models = [
+        FilterModelDTO(brand_id=row[2], id=row[0], name=row[1], brand_name=row[3])
+        for _, model_id in pairs
+        if (row := found.get(model_id)) is not None
+    ]
+    models.sort(key=lambda m: (m.brand_name.lower(), m.name.lower()))
+    return tuple(models)
 
 
 def _filter_dto(session, user_filter: UserFilter) -> FilterDTO:
     brand = session.get(Brand, user_filter.brand_id) if user_filter.brand_id else None
+    many = unpack_brand_ids(user_filter.brand_ids)
+    if not many and user_filter.brand_group:
+        many = tuple(sorted(load_brand_groups(session).get(user_filter.brand_group, ())))
+    brand_rows = (
+        session.execute(select(Brand.id, Brand.name).where(Brand.id.in_(many)).order_by(Brand.name)).all()
+        if many
+        else []
+    )
     model = session.get(CarModel, user_filter.car_model_id) if user_filter.car_model_id else None
+    models = _filter_models(session, user_filter)
     return FilterDTO(
         id=user_filter.id,
         brand_name=brand.name if brand else None,
@@ -689,6 +826,10 @@ def _filter_dto(session, user_filter: UserFilter) -> FilterDTO:
         price_max_usd=float(user_filter.price_max_usd)
         if user_filter.price_max_usd is not None
         else None,
+        price_min_usd=float(user_filter.price_min_usd)
+        if user_filter.price_min_usd is not None
+        else None,
+        below_market_min_usd=user_filter.below_market_min_usd,
         below_market_only=user_filter.below_market_only,
         below_market_percent=user_filter.below_market_percent,
         skip_foreign=user_filter.skip_foreign,
@@ -698,6 +839,11 @@ def _filter_dto(session, user_filter: UserFilter) -> FilterDTO:
         fuel_groups=user_filter.fuel_groups,
         brand_id=user_filter.brand_id,
         car_model_id=user_filter.car_model_id,
+        brand_ids=tuple(row.id for row in brand_rows),
+        brand_names=tuple(row.name for row in brand_rows),
+        updated_at=user_filter.updated_at,
+        models=models,
+        car_model_ids=user_filter.car_model_ids,
     )
 
 
@@ -767,6 +913,10 @@ def create_filter(
     brand_group: str | None = None,
     max_age_years: int | None = None,
     fuel_groups: str | None = None,
+    brand_ids: str | None = None,
+    price_min_usd: float | None = None,
+    below_market_min_usd: int | None = None,
+    car_model_ids: str | None = None,
 ) -> FilterDTO:
     with SessionLocal() as session:
         user = session.scalar(select(BotUser).where(BotUser.telegram_id == telegram_id))
@@ -793,6 +943,10 @@ def create_filter(
                 brand_group,
                 max_age_years,
                 fuel_groups,
+                brand_ids,
+                float(price_min_usd) if price_min_usd is not None else None,
+                below_market_min_usd,
+                car_model_ids,
             ),
         )
         user_filter = UserFilter(
@@ -810,6 +964,10 @@ def create_filter(
             brand_group=brand_group,
             max_age_years=max_age_years,
             fuel_groups=fuel_groups,
+            brand_ids=brand_ids,
+            price_min_usd=Decimal(str(price_min_usd)) if price_min_usd is not None else None,
+            below_market_min_usd=below_market_min_usd,
+            car_model_ids=car_model_ids,
         )
         session.add(user_filter)
         session.commit()
@@ -857,6 +1015,11 @@ def update_filter(
     brand_group: str | None = None,
     max_age_years: int | None = None,
     fuel_groups: str | None = None,
+    brand_ids: str | None = None,
+    price_min_usd: float | None = None,
+    below_market_min_usd: int | None = None,
+    car_model_ids: str | None = None,
+    expected_updated_at: datetime | None = None,
 ) -> FilterDTO:
     """Правка готового фильтра (панель, /edit_filter) — UPDATE той же строки.
 
@@ -878,6 +1041,11 @@ def update_filter(
         )
         if user_filter is None:
             raise LookupError(f"filter {filter_id} of {telegram_id} not found")
+        # Сайт: правку из бота после открытия формы не затираем (бот не передаёт).
+        if expected_updated_at is not None and user_filter.updated_at is not None and (
+            _as_aware(user_filter.updated_at) != _as_aware(expected_updated_at)
+        ):
+            raise StaleFilterError(user_filter.id)
         price = float(price_max_usd) if price_max_usd is not None else None
         _check_duplicate(
             session,
@@ -896,6 +1064,10 @@ def update_filter(
                 brand_group,
                 max_age_years,
                 fuel_groups,
+                brand_ids,
+                float(price_min_usd) if price_min_usd is not None else None,
+                below_market_min_usd,
+                car_model_ids,
             ),
             exclude_id=user_filter.id,
         )
@@ -912,6 +1084,12 @@ def update_filter(
         user_filter.brand_group = brand_group
         user_filter.max_age_years = max_age_years
         user_filter.fuel_groups = fuel_groups
+        user_filter.brand_ids = brand_ids
+        user_filter.price_min_usd = (
+            Decimal(str(price_min_usd)) if price_min_usd is not None else None
+        )
+        user_filter.below_market_min_usd = below_market_min_usd
+        user_filter.car_model_ids = car_model_ids
         session.commit()
         return _filter_dto(session, user_filter)
 
@@ -925,9 +1103,16 @@ def create_preset_filter(telegram_id: int, preset_code: str) -> FilterDTO:
     preset = find_preset(preset_code)
     if preset is None:
         raise LookupError(f"unknown preset {preset_code!r}")
+    # Группа пресета («Японцы») пишется набором марок, а не legacy-полем:
+    # потом в панели можно снять лишнюю марку (решение владельца 10.11.2026).
+    group_ids: tuple[int, ...] = ()
+    if preset.brand_group:
+        with SessionLocal() as session:
+            group_ids = tuple(sorted(load_brand_groups(session).get(preset.brand_group, ())))
     return create_filter(
         telegram_id,
-        brand_id=None,
+        brand_id=group_ids[0] if len(group_ids) == 1 else None,
+        brand_ids=pack_brand_ids(group_ids),
         car_model_id=None,
         year_from=None,
         year_to=None,
@@ -936,7 +1121,9 @@ def create_preset_filter(telegram_id: int, preset_code: str) -> FilterDTO:
         below_market_only=True,
         below_market_percent=preset.below_market_percent,
         region=preset.region,
-        brand_group=preset.brand_group,
+        # Марок группы в базе нет вовсе — остаётся legacy-группа (матчит пусто,
+        # как и раньше), а не «все марки».
+        brand_group=preset.brand_group if preset.brand_group and not group_ids else None,
         max_age_years=preset.max_age_years,
     )
 
@@ -1015,6 +1202,20 @@ def _block_labels(session, listing: Listing) -> dict[str, tuple[str, str]]:
     if city:
         options[KIND_CITY] = (block_value(KIND_CITY, city=city), city)
     return options
+
+
+def was_sent_to(telegram_id: int, listing_id: int) -> bool:
+    """Бот показывал это объявление этому человеку — рассылкой, превью фильтра или
+    витриной (`services/shown_listings.py`). Проверка всех кнопок карточки."""
+    with SessionLocal() as session:
+        return shown_listings.was_shown_to(session, telegram_id, listing_id)
+
+
+def mark_shown(telegram_id: int, listing_ids: list[int]) -> None:
+    """Запомнить карточки витрины, показанные человеку (кнопки под ними)."""
+    with SessionLocal() as session:
+        shown_listings.mark_shown(session, telegram_id, listing_ids)
+        session.commit()
 
 
 def block_options(listing_id: int) -> BlockOptions | None:
@@ -1146,6 +1347,30 @@ def log_menu_open(telegram_id: int) -> None:
             return
         log_event(session, user.id, EVENT_MENU_OPEN)
         session.commit()
+
+
+def issue_site_login_token(telegram_id: int) -> str | None:
+    """Ссылка входа на сайт для любого пользователя бота (services/site_auth.py)."""
+    from app.services.site_auth import issue_login_token
+
+    with SessionLocal() as session:
+        return issue_login_token(session, telegram_id)
+
+
+def claim_site_login(nonce: str, telegram_id: int):
+    """Открыли ссылку «Войти через Telegram» — закрепить запрос (services/site_tg_login.py)."""
+    from app.services.site_tg_login import claim
+
+    with SessionLocal() as session:
+        return claim(session, nonce, telegram_id)
+
+
+def answer_site_login(request_id: int, telegram_id: int, choice: str) -> str:
+    """Выбран код (или «Не я») в сообщении входа на сайт."""
+    from app.services.site_tg_login import answer
+
+    with SessionLocal() as session:
+        return answer(session, request_id, telegram_id, choice)
 
 
 def issue_admin_login_token(telegram_id: int) -> str | None:
@@ -1308,10 +1533,12 @@ def mark_listing_gone(listing_id: int, reason: str, status_id: int | None = None
 
 def save_seller_phone(listing_id: int, phone: str | None) -> None:
     """Номер продавца, взятый по нажатию «Все фото» (None — продавец скрыл)."""
+    values: dict = {"seller_phone": phone}
+    digest = phone_hash(phone)  # bulk update минует событие ORM — признак считаем сами
+    if digest is not None:
+        values["seller_phone_hash"] = digest
     with SessionLocal() as session:
-        session.execute(
-            update(Listing).where(Listing.id == listing_id).values(seller_phone=phone)
-        )
+        session.execute(update(Listing).where(Listing.id == listing_id).values(**values))
         session.commit()
 
 
@@ -1346,6 +1573,7 @@ def preview_for_filter(filter_id: int, exclude_ids=frozenset()) -> list[PendingN
             delayed_lag_minutes=settings.delayed_tier_lag_minutes,
             max_below_percent=settings.bot_max_below_market_percent,
             exclude_listing_ids=frozenset(exclude_ids),
+            require_photo=settings.bot_push_require_photo,
         )
 
 

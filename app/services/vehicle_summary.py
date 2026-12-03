@@ -10,8 +10,11 @@ from sqlalchemy.orm import Session
 
 from app.models import Brand, CarModel, DailyMarketStat, Generation, Listing, RawPayload
 from app.services.analytics import select_by_mileage
+from app.services.fuel import FUEL_GROUPS, FUEL_LABELS
 from app.services.images import extract_image_url as _extract_image_url
+from app.services.same_car import one_per_car
 from app.services.sources import listing_public_url
+from app.services.stats import merge_customs_split
 
 
 def _percentile(values: list[float], p: float) -> float:
@@ -111,6 +114,56 @@ def _detect_anomalies(listings: list[Listing], market_average: float) -> dict:
     }
 
 
+def _nice_step(raw: float) -> float:
+    """Шаг корзины «по-человечески»: 1/2/2.5/5 × 10^k — подписи оси без копеек."""
+    if raw <= 0:
+        return 1.0
+    magnitude = 10 ** int(f"{raw:e}".split("e")[1])
+    for factor in (1, 2, 2.5, 5, 10):
+        if raw <= factor * magnitude:
+            return float(factor * magnitude)
+    return float(10 * magnitude)
+
+
+def _price_distribution(prices: list[float], *, max_bins: int = 14) -> dict:
+    """Гистограмма цен когорты «модель+год» — «где ваша машина на рынке».
+
+    Границы — усы IQR (как у аномалий), а не min/max: одна машина за $300k
+    сжала бы всю когорту в один столбик. Вышедшие за усы не выбрасываем, а
+    считаем отдельно (`below`/`above`) — сумма столбиков + хвосты = `total`.
+    Корзин ~√n в пределах 5–14, шаг округлён до «красивого».
+    """
+    if len(prices) < 4:
+        return {"step": 0, "bins": [], "below": 0, "above": 0, "total": len(prices)}
+    q1 = _percentile(prices, 0.25)
+    q3 = _percentile(prices, 0.75)
+    iqr = q3 - q1
+    lo = max(min(prices), q1 - 1.5 * iqr)
+    hi = min(max(prices), q3 + 1.5 * iqr)
+    if hi <= lo:
+        hi = lo + 1
+    target = max(5, min(max_bins, round(len(prices) ** 0.5)))
+    step = _nice_step((hi - lo) / target)
+    start = (lo // step) * step
+    count = max(1, int(-(-(hi - start) // step)))  # ceil
+    if start + count * step <= hi:
+        count += 1
+    bins = [
+        {"from_usd": round(start + i * step, 2), "to_usd": round(start + (i + 1) * step, 2), "count": 0}
+        for i in range(count)
+    ]
+    below = above = 0
+    for price in prices:
+        if price < lo:
+            below += 1
+        elif price > hi:
+            above += 1
+        else:
+            index = min(count - 1, int((price - start) // step))
+            bins[index]["count"] += 1
+    return {"step": step, "bins": bins, "below": below, "above": above, "total": len(prices)}
+
+
 Granularity = Literal["week", "month"]
 
 # Окна разной длины намеренно: недельная точка частая, за 3 года их было бы ~156
@@ -183,7 +236,15 @@ def _trend_points(
         )
         # Медиана — медиана дневных медиан, а НЕ их средневзвешенное: усреднять
         # медианы значит получить величину, которая медианой уже не является.
-        period_median = float(median(sorted(float(item.median_price_usd) for item in bucket)))
+        # Строки, различающиеся только растаможкой, — одна строка (как до разметки
+        # mashina, задача 86): иначе мелкие подгруппы `not_cleared` голосовали бы
+        # наравне с целыми группами и двигали медиану ступенькой.
+        merged = merge_customs_split(
+            bucket, key=lambda item: (item.stat_date, item.generation_id, item.mileage_bucket)
+        )
+        period_median = float(
+            median(sorted(item.median_price_usd for item in merged if item.median_price_usd is not None))
+        )
         # Строки daily_market_stats — суточные СРЕЗЫ одного и того же запаса, их
         # сумма за неделю считала бы одну машину семь раз. Показываем среднее
         # число активных объявлений в сутки — это и есть «сколько их стояло».
@@ -208,6 +269,7 @@ def _intake_points(
     generation_id: int | None,
     year: int,
     granularity: str,
+    fuel: str | None = None,
 ) -> list[dict]:
     """Сколько объявлений появилось у нас за период.
 
@@ -229,6 +291,8 @@ def _intake_points(
     ]
     if generation_id is not None:
         conditions.append(Listing.generation_id == generation_id)
+    if fuel is not None:
+        conditions.append(Listing.fuel_group == fuel)
 
     seen_at = session.scalars(select(Listing.first_seen_at).where(*conditions)).all()
     if not seen_at:
@@ -265,6 +329,27 @@ def _intake_points(
     return points
 
 
+def _fuel_breakdown(session: Session, conditions: list) -> list[dict]:
+    """Типы топлива в когорте: сколько объявлений и медиана цены (порядок — FUEL_GROUPS).
+    Неизвестное топливо — отдельной строкой `fuel=None`: видно, сколько машин выпадет
+    при выборе типа."""
+    rows = session.execute(select(Listing.fuel_group, Listing.current_price_usd).where(*conditions).limit(5000)).all()
+    prices: dict[str | None, list[float]] = defaultdict(list)
+    for group, price in rows:
+        prices[group if group in FUEL_GROUPS else None].append(float(price))
+    order = [*FUEL_GROUPS, None]
+    return [
+        {
+            "fuel": key,
+            "label": FUEL_LABELS[key] if key else "Не указано",
+            "samples": len(prices[key]),
+            "median_usd": round(float(median(prices[key])), 2),
+        }
+        for key in order
+        if prices.get(key)
+    ]
+
+
 def get_vehicle_summary(
     session: Session,
     *,
@@ -274,25 +359,45 @@ def get_vehicle_summary(
     generation_id: int | None = None,
     mileage_km: int | None = None,
     granularity: Granularity = "week",
+    fuel: str | None = None,
 ) -> dict:
+    """Оценка «Оценить авто» и сводка рынка по модели и году.
+
+    `fuel` (19.11.2026, решение владельца) — сузить когорту до типа топлива
+    (`listings.fuel_group`); без него — все типы, как раньше. Объявления без
+    известного топлива при выбранном типе не берутся. Динамика цены (`trend`)
+    строится по дневным агрегатам без топлива — она всегда по всем типам.
+    `fuels` — сравнение типов в той же когорте (без сужения), для переключателя.
+    """
+    if fuel is not None and fuel not in FUEL_GROUPS:
+        raise LookupError("Неизвестный тип топлива")
     brand = session.get(Brand, brand_id)
     car_model = session.get(CarModel, model_id)
     if not brand or not car_model:
         raise LookupError("Марка или модель не найдены")
     generation = session.get(Generation, generation_id) if generation_id else None
 
-    conditions = [
-        Listing.is_active.is_(True),
-        Listing.analytics_eligible.is_(True),
-        Listing.brand_id == brand_id,
-        Listing.car_model_id == model_id,
-        Listing.year == year,
-        Listing.current_price_usd.is_not(None),
-    ]
-    if generation_id is not None:
-        conditions.append(Listing.generation_id == generation_id)
+    def cohort_of(L, *, by_fuel: bool) -> list:
+        conditions = [
+            L.is_active.is_(True),
+            L.analytics_eligible.is_(True),
+            L.brand_id == brand_id,
+            L.car_model_id == model_id,
+            L.year == year,
+            L.current_price_usd.is_not(None),
+        ]
+        if generation_id is not None:
+            conditions.append(L.generation_id == generation_id)
+        if by_fuel and fuel is not None:
+            conditions.append(L.fuel_group == fuel)
+        return conditions
 
-    listings = session.scalars(select(Listing).where(*conditions).limit(1000)).all()
+    def one_car_cohort(by_fuel: bool) -> list:
+        # Копии одной машины — один голос (задача 98): лучшая копия среди подходящих.
+        return [*cohort_of(Listing, by_fuel=by_fuel), one_per_car(lambda L: cohort_of(L, by_fuel=by_fuel))]
+
+    fuels = _fuel_breakdown(session, one_car_cohort(False))
+    listings = session.scalars(select(Listing).where(*one_car_cohort(True)).limit(1000)).all()
     if not listings:
         raise LookupError("Недостаточно похожих активных объявлений")
 
@@ -333,6 +438,7 @@ def get_vehicle_summary(
         generation_id=generation_id,
         year=year,
         granularity=granularity,
+        fuel=fuel,
     )
 
     return {
@@ -357,7 +463,10 @@ def get_vehicle_summary(
         },
         "representative_listing": representative,
         "anomalies": anomalies,
+        "price_distribution": _price_distribution(cohort_prices),
         "granularity": granularity,
         "trend": trend,
         "intake": intake,
+        "fuel": fuel,
+        "fuels": fuels,
     }

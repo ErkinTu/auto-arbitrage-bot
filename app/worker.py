@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 
@@ -180,24 +181,93 @@ def rebuild_stats_if_due(last_rebuild_at: datetime | None) -> datetime | None:
     return now
 
 
-def mashina_fuel_labeling_if_due(last_run_date: date | None) -> date | None:
-    """Раз в локальные сутки, ночью: полная разметка топлива mashina.
+def _in_night_labeling_window(settings) -> bool:
+    """Окно ночной разметки mashina: [full_scan_hour, bot_active_start_hour) по SCHEDULER_TIMEZONE."""
+    hour = local_now(settings.scheduler_timezone).hour
+    return settings.full_scan_hour <= hour < settings.bot_active_start_hour
 
-    Только между `full_scan_hour` и началом окна бота: прогон ~20 минут, и
-    рестарт worker-а днём не должен на столько задерживать напоминания.
-    Возвращает дату запуска (или None — не время / уже было сегодня).
+
+def mashina_labeling_if_due(last_run_date: date | None) -> date | None:
+    """Раз в локальные сутки, ночью: полная разметка mashina по спискам API —
+    топливо, привод, растаможка (каждая ~10–20 мин).
+
+    Шаги независимы (ревью задачи 86, 01.12.2026):
+    - у каждого свой выключатель (`MASHINA_FUEL|DRIVE|CUSTOMS_FULL_ENABLED`);
+    - у каждого свой try: сбой одного не отменяет остальные и не ведёт к
+      повтору всей цепочки каждую минуту;
+    - окно проверяется ПЕРЕД каждым шагом: цепочка, начатая в 07:50 после
+      субботнего full-scan, не держит основной цикл worker-а (пересчёт
+      статистики, напоминания, платежи) после начала окна бота — оставшиеся
+      шаги пропускаются до следующей ночи.
+    Дата прохода ставится в любом случае, если окно было открыто на старте.
+    Возвращает её (или None — не время / уже было сегодня / всё выключено).
     """
     settings = get_settings()
-    if not settings.mashina_fuel_full_enabled:
+    steps = (
+        ("fuel", settings.mashina_fuel_full_enabled, run_mashina_fuel_labeling),
+        ("drive", settings.mashina_drive_full_enabled, run_mashina_drive_labeling),
+        ("customs", settings.mashina_customs_full_enabled, run_mashina_customs_labeling),
+    )
+    if not any(enabled for _name, enabled, _run in steps):
         return None
-    now = local_now(settings.scheduler_timezone)
-    today = now.date()
+    today = local_now(settings.scheduler_timezone).date()
     if last_run_date == today:
         return None
-    if not settings.full_scan_hour <= now.hour < settings.bot_active_start_hour:
+    if not _in_night_labeling_window(settings):
         return None
-    run_mashina_fuel_labeling()
+    for name, enabled, run in steps:
+        if not enabled:
+            continue
+        if not _in_night_labeling_window(settings):
+            logger.info("mashina %s labeling (full) skipped: night window is over, next run tomorrow", name)
+            continue
+        try:
+            run()
+        except Exception:
+            logger.exception("mashina %s labeling (full) failed", name)
     return today
+
+
+def run_mashina_drive_labeling():
+    """Полная разметка привода mashina (worker ночью после топлива, `cli.py drive-backfill`)."""
+    from app.services.drive_labeling import label_mashina_drive
+
+    settings = get_settings()
+    with SessionLocal() as session:
+        source = get_or_create_source(session, "mashina.kg", settings.mashina_api_url)
+        session.commit()
+        parser = MashinaParser()
+        try:
+            report = label_mashina_drive(session, parser, source.id, max_pages=None)
+        finally:
+            parser.close()
+    logger.log(
+        logging.WARNING if report.failed or report.rejected else logging.INFO,
+        "mashina drive labeling (full): requests=%s seen=%s updated=%s failed=%s rejected=%s",
+        report.requests, report.seen, report.updated, report.failed, report.rejected,
+    )
+    return report
+
+
+def run_mashina_customs_labeling():
+    """Полная разметка растаможки mashina (worker ночью после привода, `cli.py customs-backfill`)."""
+    from app.services.customs_labeling import label_mashina_customs
+
+    settings = get_settings()
+    with SessionLocal() as session:
+        source = get_or_create_source(session, "mashina.kg", settings.mashina_api_url)
+        session.commit()
+        parser = MashinaParser()
+        try:
+            report = label_mashina_customs(session, parser, source.id, max_pages=None)
+        finally:
+            parser.close()
+    logger.log(
+        logging.WARNING if report.failed or report.rejected else logging.INFO,
+        "mashina customs labeling (full): requests=%s seen=%s updated=%s failed=%s rejected=%s",
+        report.requests, report.seen, report.updated, report.failed, report.rejected,
+    )
+    return report
 
 
 def run_mashina_fuel_labeling():
@@ -214,14 +284,15 @@ def run_mashina_fuel_labeling():
             report = label_mashina_fuel(session, parser, source.id, max_pages=None)
         finally:
             parser.close()
-    level = logging.WARNING if report.failed else logging.INFO
+    level = logging.WARNING if report.failed or report.rejected else logging.INFO
     logger.log(
         level,
-        "mashina fuel labeling (full): requests=%s seen=%s updated=%s failed=%s",
+        "mashina fuel labeling (full): requests=%s seen=%s updated=%s failed=%s rejected=%s",
         report.requests,
         report.seen,
         report.updated,
         report.failed,
+        report.rejected,
     )
     return report
 
@@ -312,6 +383,22 @@ def run_lalafo_maintenance() -> None:
         )
 
 
+def prune_shown_listings_if_due(last_run_date: date | None) -> date | None:
+    """Раз в локальные сутки: забыть показы витрины старше 90 дней
+    (`services/shown_listings.py`). Возвращает дату запуска."""
+    from app.services import shown_listings
+
+    today = local_now(get_settings().scheduler_timezone).date()
+    if last_run_date == today:
+        return None
+    with SessionLocal() as session:
+        removed = shown_listings.prune_shown(session)
+        session.commit()
+    if removed:
+        logger.info("bot shown listings: pruned %s rows older than %s days", removed, shown_listings.SHOWN_RETENTION_DAYS)
+    return today
+
+
 def send_renewal_reminders_if_due(last_run_date: date | None) -> date | None:
     """Раз в локальные сутки: напоминает подписчикам об истечении.
 
@@ -334,6 +421,7 @@ def send_renewal_reminders_if_due(last_run_date: date | None) -> date | None:
         users = session.scalars(
             select(BotUser).where(
                 BotUser.access_status == "subscriber",
+                BotUser.telegram_id.is_not(None),  # аккаунт по почте: бот ему не пишет
                 BotUser.subscription_expires_at.is_not(None),
                 BotUser.subscription_expires_at > now,
                 BotUser.subscription_expires_at <= threshold,
@@ -600,10 +688,25 @@ def main() -> None:
         settings.bot_active_end_hour,
         settings.scheduler_timezone,
     )
+    # Проверка «не снято ли» — своим потоком: основной цикл часами занят обходами.
+    from app.services.liveness import liveness_loop
+
+    threading.Thread(target=liveness_loop, name="liveness", daemon=True).start()
+    # Хэши фото (services/photo_hashes.py) — тоже своим потоком: скачивание идёт часами.
+    from app.services.photo_hashes import photo_hash_loop
+    from app.services.same_car import rebuild_if_due as same_car_if_due
+
+    threading.Thread(target=photo_hash_loop, name="photo-hash", daemon=True).start()
+    last_same_car_at: datetime | None = None
     last_rebuild_at: datetime | None = None
     last_maintenance_date: date | None = None
-    last_fuel_label_date: date | None = None
+    last_mashina_label_date: date | None = None
     last_reminder_date: date | None = None
+    last_shown_prune_date: date | None = None
+    from app.services import parser_alert
+
+    alert_state = parser_alert.AlertState()
+    last_alert_check: float = 0.0
     while True:
         try:
             scans = run_weekend_full_scans()
@@ -612,11 +715,11 @@ def main() -> None:
         except Exception:
             logger.exception("weekend full scan cycle failed")
         try:
-            fuel_date = mashina_fuel_labeling_if_due(last_fuel_label_date)
-            if fuel_date is not None:
-                last_fuel_label_date = fuel_date
+            label_date = mashina_labeling_if_due(last_mashina_label_date)
+            if label_date is not None:
+                last_mashina_label_date = label_date
         except Exception:
-            logger.exception("mashina fuel labeling failed")
+            logger.exception("mashina labeling failed")
         try:
             # До пересчета статистики, чтобы дневные агрегаты не включали зависшие.
             ran_date = lalafo_maintenance_if_due(last_maintenance_date)
@@ -624,6 +727,14 @@ def main() -> None:
                 last_maintenance_date = ran_date
         except Exception:
             logger.exception("lalafo maintenance failed")
+        # Группы «та же машина» — ДО статистики: средняя цена берёт одну копию на машину
+        # (`same_car.one_per_car`), и свежие группы должны попасть в этот же пересчёт.
+        try:
+            same_car_at = same_car_if_due(last_same_car_at)
+            if same_car_at is not None:
+                last_same_car_at = same_car_at
+        except Exception:
+            logger.exception("same car rebuild failed")
         try:
             rebuilt_at = rebuild_stats_if_due(last_rebuild_at)
             if rebuilt_at is not None:
@@ -636,6 +747,12 @@ def main() -> None:
                 last_reminder_date = reminded_date
         except Exception:
             logger.exception("subscription renewal reminders failed")
+        try:
+            pruned_date = prune_shown_listings_if_due(last_shown_prune_date)
+            if pruned_date is not None:
+                last_shown_prune_date = pruned_date
+        except Exception:
+            logger.exception("pruning bot shown listings failed")
         try:
             send_trial_paywall_notices()
         except Exception:
@@ -656,6 +773,14 @@ def main() -> None:
             expire_stale_payments()
         except Exception:
             logger.exception("expiring stale payments failed")
+        # Парсер молчит? Раз в 5 минут: порог — час, чаще смотреть незачем.
+        if time.monotonic() - last_alert_check >= 300:
+            last_alert_check = time.monotonic()
+            try:
+                with SessionLocal() as session:
+                    parser_alert.check(session, alert_state)
+            except Exception:
+                logger.exception("parser alert check failed")
         time.sleep(60)
 
 

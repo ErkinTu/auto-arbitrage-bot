@@ -1,14 +1,23 @@
 from __future__ import annotations
 
+from typing import Annotated, Any
 from urllib.parse import quote
 
 from aiogram.filters.callback_data import CallbackData
+from pydantic import BeforeValidator
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from app.bot.db import FilterDTO
+from app.services import public_ids
 from app.services.filter_presets import BASE_PRESET_CODE, presets
 from app.services.plans import PLANS
+
+def lifetime_offer_kb() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="♾ Забронировать место и оплатить", callback_data=LifetimeCB(action="buy"))
+    return builder.as_markup()
+
 
 def pay_kb(url: str, label: str) -> InlineKeyboardMarkup:
     """Одна кнопка-ссылка на страницу оплаты Finik (QR / банковское приложение)."""
@@ -21,13 +30,22 @@ class PlanCB(CallbackData, prefix="plan"):
     code: str  # код тарифа из services/plans.py
 
 
-def plans_kb() -> InlineKeyboardMarkup:
+class LifetimeCB(CallbackData, prefix="lt"):
+    """Пожизненный доступ «Основатель»: offer — условия, buy — резерв и ссылка."""
+
+    action: str  # offer | buy
+
+
+def plans_kb(lifetime_label: str | None = None) -> InlineKeyboardMarkup:
     """Меню тарифов: по кнопке на план, в порядке реестра (рекомендуемый первым).
 
     По одной кнопке в строку: в подписи и срок, и скорость, и цена — в два
-    столбца это не читается на телефоне.
+    столбца это не читается на телефоне. `lifetime_label` — кнопка места
+    «Основателя» первой строкой, пока идёт продажа.
     """
     builder = InlineKeyboardBuilder()
+    if lifetime_label:
+        builder.button(text=lifetime_label, callback_data=LifetimeCB(action="offer"))
     for plan in PLANS:
         builder.button(text=plan.button_label, callback_data=PlanCB(code=plan.code))
     builder.adjust(1)
@@ -43,6 +61,23 @@ class PlayCB(CallbackData, prefix="play"):
 def play_kb() -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(text="▶️ Включить уведомления", callback_data=PlayCB(action="resume"))
+    return builder.as_markup()
+
+
+class SiteLoginCB(CallbackData, prefix="tgl"):
+    """Вход на сайт кнопкой: выбор кода с экрана или «Не я» (services/site_tg_login.py)."""
+
+    request_id: int
+    choice: str  # двузначный код или "no"
+
+
+def site_login_kb(request_id: int, options: list[str]) -> InlineKeyboardMarkup:
+    """Три кода в ряд (один верный) и «Не я» отдельной строкой."""
+    builder = InlineKeyboardBuilder()
+    for code in options:
+        builder.button(text=code, callback_data=SiteLoginCB(request_id=request_id, choice=code))
+    builder.button(text="✖️ Это не я", callback_data=SiteLoginCB(request_id=request_id, choice="no"))
+    builder.adjust(len(options), 1)
     return builder.as_markup()
 
 
@@ -148,15 +183,47 @@ class RegionCB(CallbackData, prefix="region"):
     code: str  # код региона из regions.REGION_CHOICES или ALL_CARS_CODE («Все авто»)
 
 
-class BlockMenuCB(CallbackData, prefix="blkm"):
+def _listing_from_button(value: object) -> int:
+    """Объявление в кнопке → id. В кнопке — токен (`services/public_ids.py`): Telegram
+    отдаёт `callback_data` от клиента, а модифицированный клиент может прислать любое
+    значение — с числом так перебиралась бы база (фото и WhatsApp продавца через
+    «📷 Все фото»). Подделанный токен → 0 («кнопка устарела»). Число — кнопки,
+    отправленные до 03.12.2026: → −id, обработчик пустит его, только если бот
+    присылал это объявление этому человеку (`handlers._button_listing`).
+
+    Строка из 11 символов — сначала токен (он бывает и из одних цифр), и только если не
+    токен — старое число. Цифры — только ASCII (`²`, `٣` → 0, а не падение)."""
+    if isinstance(value, int):
+        return value
+    text = str(value)
+    listing_id = public_ids.decode_token(text)
+    if listing_id is not None:
+        return listing_id
+    number = public_ids.parse_number(text)
+    return -number if number is not None else 0
+
+
+ButtonListing = Annotated[int, BeforeValidator(_listing_from_button)]
+
+
+class _ListingButton:
+    """Примесь к CallbackData: `listing_id` уходит в Telegram токеном, а не числом."""
+
+    def _encode_value(self, key: str, value: Any) -> str:
+        if key == "listing_id" and isinstance(value, int) and value > 0:
+            return public_ids.encode(value)
+        return super()._encode_value(key, value)  # type: ignore[misc]
+
+
+class BlockMenuCB(_ListingButton, CallbackData, prefix="blkm"):
     """Кнопка под карточкой: открыть меню «что именно не показывать»."""
 
-    listing_id: int
+    listing_id: ButtonListing
 
 
-class BlockCB(CallbackData, prefix="blk"):
+class BlockCB(_ListingButton, CallbackData, prefix="blk"):
     kind: str  # brand | model | city
-    listing_id: int
+    listing_id: ButtonListing
 
 
 class BlockDeleteCB(CallbackData, prefix="blkd"):
@@ -172,17 +239,17 @@ def block_menu_kb(listing_id: int) -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
-class HideCB(CallbackData, prefix="hide"):
+class HideCB(_ListingButton, CallbackData, prefix="hide"):
     """«🚫 Не то» под карточкой: одним тапом скрыть модель (нет модели — марку)."""
 
-    listing_id: int
+    listing_id: ButtonListing
 
 
-class UnhideCB(CallbackData, prefix="unhide"):
+class UnhideCB(_ListingButton, CallbackData, prefix="unhide"):
     """«↩️ Вернуть» после «Не то»: снять только что поставленный запрет."""
 
     block_id: int
-    listing_id: int
+    listing_id: ButtonListing
 
 
 class DigestCB(CallbackData, prefix="dg"):
@@ -255,10 +322,10 @@ def with_rows(markup: InlineKeyboardMarkup | None, rows: list) -> InlineKeyboard
     return InlineKeyboardMarkup(inline_keyboard=combined) if combined else None
 
 
-class PhotosCB(CallbackData, prefix="ph"):
+class PhotosCB(_ListingButton, CallbackData, prefix="ph"):
     """«📷 Все фото» под карточкой (план 31.10.2026, п. 2.4)."""
 
-    listing_id: int
+    listing_id: ButtonListing
 
 
 def card_kb(listing_id: int, url: str, *, photos: bool = False) -> InlineKeyboardMarkup:

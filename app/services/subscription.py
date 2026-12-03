@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.models import BotUser, Payment
 from app.services.access_schedule import append_block
 from app.services.events import EVENT_PAID, log_event
+from app.services.lifetime import LIFETIME_PLAN_CODE, activate_seat
 from app.services.plans import ORIGIN_PAYMENT, plan_for_code
 
 
@@ -85,7 +86,10 @@ def extend_paid_access(
     user.subscription_expires_at = next_expiry(user.subscription_expires_at, now, days)
     user.access_status = "subscriber"
     user.renewal_reminded_at = None
-    user.is_active = True
+    # «Чат жив» — только у аккаунта с Telegram: аккаунт по почте (задача 87) боту
+    # и worker не виден, пока не подключит Telegram.
+    if user.telegram_id is not None:
+        user.is_active = True
     return user.subscription_expires_at
 
 
@@ -103,6 +107,11 @@ def apply_paid_payment(
     payment.paid_at = now
     payment.finik_transaction_id = provider_txn_id
     payment.raw_callback = raw_callback
+
+    if payment.plan_code == LIFETIME_PLAN_CODE:
+        # Место «Основателя»: не дни в хвост, а номер места и пожизненный блок.
+        activate_seat(session, payment, now=now)
+        return session.get(BotUser, payment.user_id)
 
     user = session.get(BotUser, payment.user_id)
     if user is None:  # платёж без пользователя — не должно случаться

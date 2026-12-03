@@ -111,16 +111,65 @@ def test_current_choice_is_marked() -> None:
 # --- применение кнопок ----------------------------------------------------------------
 
 
-def test_changing_brand_resets_model_and_group() -> None:
-    draft = {**fp.new_draft(), "brand_id": 1, "car_model_id": 10, "model_name": "Camry"}
-    draft, advance = fp.apply_choice(draft, "brand", "2")
-    assert advance and draft["brand_id"] == 2 and draft["car_model_id"] is None
-    same, _ = fp.apply_choice({**draft, "car_model_id": 11}, "brand", "2")
-    assert same["car_model_id"] == 11  # та же марка — модель не сбрасываем
-    grouped, _ = fp.apply_choice(draft, "group", "japan")
-    assert grouped["brand_group"] == "japan" and grouped["brand_id"] is None
-    everything, _ = fp.apply_choice(grouped, "brand", "0")
-    assert everything["brand_id"] is None and everything["brand_group"] is None
+LEXUS = BrandDTO(id=3, name="Lexus")
+SUBARU = BrandDTO(id=4, name="Subaru")
+KIA = BrandDTO(id=5, name="Kia")
+CATALOG = [TOYOTA, HONDA, LEXUS, SUBARU, KIA]
+
+
+def test_brand_is_toggle_and_models_stay_with_their_brand() -> None:
+    """Несколько марок (10.11.2026): нажатие переключает. С 01.12.2026 (задача 102)
+    модель остаётся у своей марки и при нескольких марках."""
+    draft = {**fp.new_draft(), "brand_ids": [1], "brand_labels": ["Toyota"], "brand_id": 1,
+             "brand_name": "Toyota", "models": [[1, 10, "Camry"]]}
+    assert fp.filter_fields(draft)["car_model_id"] == 10  # одна марка + одна модель — прежний вид
+    draft, advance = fp.apply_choice(draft, "brand", "5", CATALOG)
+    assert not advance  # переключатель: остаёмся на шаге
+    assert draft["brand_ids"] == [5, 1] and draft["brand_labels"] == ["Kia", "Toyota"]
+    assert draft["brand_id"] is None and draft["models"] == [[1, 10, "Camry"]]
+    fields = fp.filter_fields(draft)
+    assert fields["brand_id"] is None and fields["brand_ids"] == "1,5"
+    assert fields["car_model_id"] is None and fields["car_model_ids"] == "1:10"
+    assert "Kia, Toyota Camry" in fp.render_text(draft, fp.STEP_BRAND)
+    # Снять одну — снова ровно одна марка с моделью в прежнем виде.
+    draft, _ = fp.apply_choice(draft, "brand", "5", CATALOG)
+    assert draft["brand_id"] == 1 and draft["brand_name"] == "Toyota"
+    assert fp.filter_fields(draft)["brand_ids"] is None
+    assert fp.filter_fields(draft)["car_model_id"] == 10
+    # Сняли марку — ушли и её модели.
+    gone, _ = fp.apply_choice(draft, "brand", "1", CATALOG)
+    assert gone["models"] == [] and fp.filter_fields(gone)["car_model_ids"] is None
+    # «Готово» — дальше; «Все марки» — сброс и дальше.
+    done, advance = fp.apply_choice(draft, "bdone", "", CATALOG)
+    assert advance and fp.is_done(done, fp.STEP_BRAND)
+    everything, advance = fp.apply_choice(done, "brand", "0", CATALOG)
+    assert advance and everything["brand_ids"] == [] and everything["brand_id"] is None
+
+
+def test_group_button_marks_its_brands_and_can_be_trimmed() -> None:
+    """«Японские марки» — не отдельное поле, а отметка её марок; лишнюю можно снять."""
+    draft, _ = fp.apply_choice(fp.new_draft(), "group", "japan", CATALOG)
+    assert set(draft["brand_ids"]) == {1, 2, 3, 4} and draft["brand_group"] is None
+    keyboard = fp.render_keyboard(draft, fp.STEP_BRAND, brands=CATALOG)
+    texts = [b.text for row in keyboard.inline_keyboard for b in row]
+    assert "✅ Японские марки" in texts and "✅ Lexus" in texts and "Готово (4) →" in texts
+    trimmed, _ = fp.apply_choice(draft, "brand", "3", CATALOG)
+    assert fp.filter_fields(trimmed)["brand_ids"] == "1,2,4"
+    # Повторное нажатие на полную группу снимает её.
+    cleared, _ = fp.apply_choice(draft, "group", "japan", CATALOG)
+    assert cleared["brand_ids"] == []
+
+
+def test_brand_limit() -> None:
+    many = [BrandDTO(id=i, name=f"B{i:02d}") for i in range(1, 13)]
+    draft = fp.new_draft()
+    for brand in many[: fp.MAX_FILTER_BRANDS]:
+        draft, _ = fp.apply_choice(draft, "brand", str(brand.id), many)
+    assert len(draft["brand_ids"]) == fp.MAX_FILTER_BRANDS
+    assert fp.brand_limit_reached(draft, "brand", "11", many)
+    assert not fp.brand_limit_reached(draft, "brand", "1", many)  # снять можно
+    same, _ = fp.apply_choice(draft, "brand", "11", many)
+    assert same is draft
 
 
 @pytest.mark.parametrize(
@@ -191,8 +240,11 @@ def test_apply_text_by_step() -> None:
     assert error is None and draft["price_max_usd"] == 15000.0
     _, error = fp.apply_text(fp.new_draft(), fp.STEP_MILEAGE, "много")
     assert error and "150000" in error
-    _, error = fp.apply_text(fp.new_draft(), fp.STEP_BRAND, "Toyota")
+    _, error = fp.apply_text(fp.new_draft(), fp.STEP_REGION, "Бишкек")
     assert error == "На этом шаге выберите вариант кнопкой."
+    # Марка — поиск (задача 102 п.4): шаг не меняется, сообщение есть всегда.
+    draft, notice = fp.apply_text(fp.new_draft(), fp.STEP_BRAND, "toyota", brands=CATALOG)
+    assert notice == "✅ Добавил марку Toyota." and draft["brand_ids"] == [1]
 
 
 # --- черновик <-> фильтр ----------------------------------------------------------------
@@ -221,17 +273,21 @@ def _dto(**overrides) -> FilterDTO:
 
 
 def test_draft_round_trip_keeps_every_field() -> None:
-    item = _dto(fuel_groups="hybrid,electric")
+    item = _dto(fuel_groups="hybrid,electric", price_min_usd=3000.0, below_market_min_usd=1000)
     fields = fp.filter_fields(fp.draft_from_filter(item))
     assert fields == {
         "brand_id": 1,
+        "brand_ids": None,
         "car_model_id": 10,
+        "car_model_ids": None,
         "year_from": 2015,
         "year_to": None,
         "mileage_max_km": 150000,
         "price_max_usd": 15000.0,
+        "price_min_usd": 3000.0,
         "below_market_only": True,
         "below_market_percent": 10,
+        "below_market_min_usd": 1000,
         "skip_foreign": False,
         "region": LOCAL,
         "brand_group": None,
@@ -448,6 +504,9 @@ def flow(monkeypatch):
     monkeypatch.setattr(handlers.db, "filters_quota", lambda tid: botdb.FiltersQuota(used=0, limit=5))
     monkeypatch.setattr(handlers.db, "list_brands", lambda: [TOYOTA, HONDA])
     monkeypatch.setattr(handlers.db, "list_models", lambda brand_id: [CAMRY] if brand_id == 1 else [])
+    monkeypatch.setattr(
+        handlers.db, "list_catalog_models", lambda: [botdb.CatalogModelDTO(brand_id=1, id=10, name="Camry")]
+    )
 
     def create(tid, **fields):
         calls["create"].append(fields)
@@ -484,8 +543,10 @@ def test_create_flow_in_one_message(flow) -> None:
     assert asyncio.run(state.get_state()) == FilterPanel.active.state
     assert panel.edited and "🔧 Новый фильтр" in panel.edited[0]  # панель на месте пресетов
 
-    _press(panel, state, "brand", "1")  # Toyota → шаг 2
-    _press(panel, state, "model", "10")  # Camry → шаг 3
+    _press(panel, state, "brand", "1")  # Toyota (переключатель)
+    _press(panel, state, "bdone")  # «Готово» → шаг 2
+    _press(panel, state, "model", "10")  # Camry (переключатель, задача 102)
+    _press(panel, state, "mdone")  # «Готово» → шаг 3
     typed = _Message(bot, message_id=60, text="2015-2020")
     asyncio.run(handlers.panel_text(typed, state))
     assert typed.deleted  # ввод человека убран из чата
@@ -621,3 +682,134 @@ def test_saved_filter_opens_with_every_step_done() -> None:
     draft = fp.draft_from_filter(_dto(brand_id=None, brand_name=None, car_model_id=None, model_name=None, region=LOCAL))
     marks = _marks(fp.render_text(draft, fp.STEP_PRICE, editing=True))
     assert all(marks[n] == "✅" for n in fp.STEPS if n != fp.STEP_PRICE)
+
+
+
+# --- цена «от — до» (задача 95) ----------------------------------------------------------
+
+
+def test_price_range_text_input() -> None:
+    cases = {
+        "5000-15000": (5000.0, 15000.0),
+        "5к-15к": (5000.0, 15000.0),
+        "от 5000 до 15000": (5000.0, 15000.0),
+        "15000-5000": (5000.0, 15000.0),
+        "от 3к": (3000.0, None),
+        "5к+": (5000.0, None),
+        "до 15к": (None, 15000.0),
+        "15000": (None, 15000.0),  # просто число — «до», как раньше
+    }
+    for text, (low, high) in cases.items():
+        draft, error = fp.apply_text(fp.new_draft(), fp.STEP_PRICE, text)
+        assert error is None, text
+        assert (draft["price_min_usd"], draft["price_max_usd"]) == (low, high), text
+    for bad in ("abc", "0", "5000-5000"):
+        _, error = fp.apply_text(fp.new_draft(), fp.STEP_PRICE, bad)
+        assert error is not None, bad
+
+
+def test_price_buttons_from_and_to() -> None:
+    draft, advance = fp.apply_choice(fp.new_draft(), "pmin", "3000")
+    # «от» оставляет на шаге (следом выбирают «до»), «до» ведёт дальше, как раньше.
+    assert not advance and draft["price_min_usd"] == 3000.0
+    assert fp.is_done(draft, fp.STEP_PRICE)
+    draft, advance = fp.apply_choice(draft, "price", "15000")
+    assert advance and (draft["price_min_usd"], draft["price_max_usd"]) == (3000.0, 15000.0)
+    assert fp.step_value(draft, fp.STEP_PRICE) == "$3 000-15 000"
+    # «от» выше «до» — «до» сбрасывается, а не получается пустой диапазон.
+    draft, _ = fp.apply_choice(draft, "pmin", "20000")
+    assert (draft["price_min_usd"], draft["price_max_usd"]) == (20000.0, None)
+    # Повторное нажатие снимает границу; «Любая» — обе.
+    draft, _ = fp.apply_choice(draft, "pmin", "20000")
+    assert draft["price_min_usd"] is None
+    draft, _ = fp.apply_choice({**draft, "price_min_usd": 2000.0, "price_max_usd": 9000.0}, "price", "any")
+    assert (draft["price_min_usd"], draft["price_max_usd"]) == (None, None)
+
+
+
+# --- выгода в $ к «ниже рынка» (задача 95) -----------------------------------------------
+
+
+def test_deal_buttons_and_text() -> None:
+    # Без процента выгода включает самый мягкий порог — условие всегда видно в итоге.
+    draft, _ = fp.apply_choice(fp.new_draft(), "deal", "1000")
+    assert (draft["below_market_only"], draft["below_market_percent"], draft["below_market_min_usd"]) == (True, 5, 1000)
+    assert fp.step_value(draft, fp.STEP_MARKET) == "ниже на 5%+, выгода от $1 000"
+    assert "выгода от $1 000" in fp.summary(draft)
+    # Процент сохраняет выгоду, «Не важно» снимает всё.
+    draft, _ = fp.apply_choice(draft, "market", "20")
+    assert (draft["below_market_percent"], draft["below_market_min_usd"]) == (20, 1000)
+    draft, _ = fp.apply_choice(draft, "deal", "1000")
+    assert draft["below_market_min_usd"] is None
+    draft, _ = fp.apply_choice({**draft, "below_market_min_usd": 500}, "market", "off")
+    assert fp.filter_fields(draft)["below_market_min_usd"] is None
+    # Текстом — сумма в долларах.
+    draft, error = fp.apply_text(fp.new_draft(), fp.STEP_MARKET, "700")
+    assert error is None and draft["below_market_min_usd"] == 700 and draft["below_market_only"]
+    _, error = fp.apply_text(fp.new_draft(), fp.STEP_MARKET, "много")
+    assert error is not None
+
+
+def test_multi_brand_models_flow_and_search(flow) -> None:
+    """Задача 102: «модели ▸» у марки открывает её модели, поиск текстом добавляет модель."""
+    state, calls = flow
+    bot = _Bot()
+    panel = _Message(bot)
+    asyncio.run(handlers.cb_preset(_Query(panel), PresetCB(code=CUSTOM_PRESET), state))
+    _press(panel, state, "brand", "1")
+    _press(panel, state, "brand", "2")
+    _press(panel, state, "mbrand", "1")  # «Toyota: все модели ▸» прямо с шага марок
+    data = asyncio.run(state.get_data())
+    assert data["step"] == fp.STEP_MODEL and fp.current_model_brand(data["draft"]) == 1
+    _press(panel, state, "model", "10")
+    _press(panel, state, "mdone")  # назад к списку марок
+    assert asyncio.run(state.get_data())["step"] == fp.STEP_MODEL
+    _press(panel, state, "mdone")  # дальше
+    assert asyncio.run(state.get_data())["step"] == fp.STEP_YEARS
+    _press(panel, state, "save")
+    [fields] = calls["create"]
+    assert fields["brand_ids"] == "1,2" and fields["car_model_ids"] == "1:10" and fields["car_model_id"] is None
+
+
+def test_text_search_on_brand_step_opens_models_of_found_model(flow) -> None:
+    state, _ = flow
+    bot = _Bot()
+    panel = _Message(bot)
+    asyncio.run(handlers.cb_preset(_Query(panel), PresetCB(code=CUSTOM_PRESET), state))
+    typed = _Message(bot, message_id=62, text="camry")
+    asyncio.run(handlers.panel_text(typed, state))
+    data = asyncio.run(state.get_data())
+    assert typed.deleted and data["step"] == fp.STEP_MODEL
+    assert data["draft"]["models"] == [[1, 10, "Camry"]] and data["draft"]["brand_ids"] == [1]
+    assert "✅ Добавил Toyota Camry." in bot.edits[-1][1]
+
+
+def test_parse_amount_decimal_thousands():
+    """«1.5к» = 1 500, а не 15 000 (решение владельца 01.12.2026); «15.000» — разделитель тысяч."""
+    from app.bot.filter_panel import parse_amount, parse_price_range
+
+    assert parse_amount("1.5к", 5_000_000) == 1500
+    assert parse_amount("1,5к", 5_000_000) == 1500
+    assert parse_amount("2.25k", 5_000_000) == 2250
+    assert parse_amount("$1.5к", 5_000_000) == 1500
+    assert parse_amount("15.000", 5_000_000) == 15000
+    assert parse_amount("15к", 5_000_000) == 15000
+    assert parse_amount("15,000", 5_000_000) == 15000
+    assert parse_amount("1.500.000", 5_000_000) == 1_500_000
+    assert parse_price_range("1.5к-3к") == {"price_min_usd": 1500, "price_max_usd": 3000}
+
+
+@pytest.mark.parametrize("text", ["1.5", "12.5", "1.555к", "1.500к", "1..5к", "1.5000", "15.00", "1.5к.5", ","])
+def test_parse_amount_rejects_ambiguous_decimals(text: str) -> None:
+    """Дробь без «к» и 3+ цифры после точки при «к» — не угадываем, просим переписать."""
+    assert fp.parse_amount(text, 5_000_000) is None
+    assert fp.parse_price_range(text) is None
+
+
+def test_parse_amount_mileage_thousands() -> None:
+    assert fp.parse_amount("150.000 км", fp.MAX_MILEAGE_KM) == 150000
+    assert fp.parse_amount("150,000км", fp.MAX_MILEAGE_KM) == 150000
+    assert fp.parse_amount("150 000 км", fp.MAX_MILEAGE_KM) == 150000
+    assert fp.parse_amount("1.200.000 км", fp.MAX_MILEAGE_KM) == 1200000
+    assert fp.parse_amount("150.5к км", fp.MAX_MILEAGE_KM) == 150500
+    assert fp.parse_amount("150.5 км", fp.MAX_MILEAGE_KM) is None

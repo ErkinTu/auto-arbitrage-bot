@@ -14,9 +14,11 @@ from sqlalchemy import (
     Index,
     Integer,
     Numeric,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
+    event,
     func,
     text,
 )
@@ -123,6 +125,11 @@ class Listing(Base, TimestampMixin):
         UniqueConstraint("source_id", "external_id", name="uq_listing_source_external"),
         Index("ix_listing_similarity", "brand_id", "car_model_id", "generation_id", "year"),
         Index("ix_listing_active_price", "is_active", "current_price_usd"),
+        # Соседи по группе «та же машина» (`same_car.one_per_car`); строк с группой — единицы %.
+        Index(
+            "ix_listings_car_group", "car_group_id", "car_group_rank",
+            postgresql_where=text("car_group_id IS NOT NULL"), sqlite_where=text("car_group_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -173,6 +180,31 @@ class Listing(Base, TimestampMixin):
     # API, стирается при деактивации (services/phones.py). lalafo — из ленты
     # (`mobile`, если не `hide_phone`), mashina — со страницы по нажатию.
     seller_phone: Mapped[str | None] = mapped_column(String(20))
+    # Цена — выброс своей когорты (> K× или < 1/K медианы «модель+год», K =
+    # OUTLIER_PRICE_MEDIAN_MULTIPLE). Ставит/снимает пересчёт статистики; NULL —
+    # не проверялось (мелкая когорта, зарубежное, давно не видели). Лента прячет True.
+    price_suspect: Mapped[bool | None] = mapped_column(Boolean)
+    # Группа «та же машина» (задача 98, services/same_car.py): у всех копий одной машины —
+    # наименьший id группы; `car_group_rank` — порядок копии (0 — лучшая). NULL — копий нет
+    # (или группа больше `same_car.MAX_GROUP_SIZE`). Лента, «Лучшее», счётчики и средняя
+    # цена показывают лучшую копию СРЕДИ ПРОШЕДШИХ условия выборки (`same_car.one_per_car`);
+    # копии открываются по ссылке и видны блоком «та же машина» на странице авто.
+    car_group_id: Mapped[int | None] = mapped_column(Integer)
+    car_group_rank: Mapped[int | None] = mapped_column(SmallInteger)
+    # Признак номера: HMAC-SHA256 цифр (services/phones.py). Не стирается при
+    # снятии, ставится сам при записи номера (слушатель внизу файла).
+    seller_phone_hash: Mapped[str | None] = mapped_column(String(64), index=True)
+    # Описание продавца для сайта (services/descriptions.py): по запросу со
+    # страницы авто, телефоны замаскированы; вне payload_hash.
+    description: Mapped[str | None] = mapped_column(Text)
+    description_fetched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Видео продавца (YouTube id) — с живой проверки (services/liveness.py). Вне payload_hash, как фото.
+    video_id: Mapped[str | None] = mapped_column(String(16))
+    # Последняя живая проверка «не снято ли» у источника (services/liveness.py).
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # С какого момента новое объявление видно в ленте сайта (плавное появление,
+    # sync._schedule_feed_reveal); NULL — сразу. Бот этим полем не пользуется.
+    feed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     customs_status: Mapped[str] = mapped_column(String(30), default="unknown", nullable=False, index=True)
     seller_type: Mapped[str | None] = mapped_column(String(30))
     is_verified_seller: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -187,6 +219,12 @@ class Listing(Base, TimestampMixin):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)
     source_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     source_upped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Когда продавец последний раз обновил/поднял объявление на источнике:
+    # max(создано, поднято) — mashina `upped_at` («Обновлено» на сайте),
+    # lalafo `updated_time` (переподача у lalafo сама сдвигает `created_time`).
+    # Лента «Свежие» сортируется по COALESCE(source_updated_at, first_seen_at)
+    # (services/source_dates.py). Вне payload_hash: выводится из полей хэша.
+    source_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
     deactivated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -329,7 +367,9 @@ class BotUser(Base, TimestampMixin):
     __tablename__ = "bot_users"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    telegram_id: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False, index=True)
+    # NULL — аккаунт без Telegram (вошёл по почте, задача 87): бот ему не пишет,
+    # `is_active=False` («чата нет») отсекает его от всех рассылок.
+    telegram_id: Mapped[int | None] = mapped_column(BigInteger, unique=True, nullable=True, index=True)
     username: Mapped[str | None] = mapped_column(String(64))
     first_name: Mapped[str | None] = mapped_column(String(120))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
@@ -381,6 +421,9 @@ class BotUser(Base, TimestampMixin):
     # REFERRAL_FRIENDS_PER_BONUS засчитанных друзей). Счётчик, а не флаг:
     # начисление идемпотентно — сравниваем с числом заслуженных бонусов.
     referral_bonuses_granted: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # Метка первого касания из t.me/<бот>?start=<метка> (`hrd`, `ig`, `site_345153`…);
+    # ставится один раз, на первом /start. Каждый переход — событие `start_link`.
+    start_source: Mapped[str | None] = mapped_column(String(64), index=True)
 
 
 class AdminLoginToken(Base):
@@ -444,6 +487,181 @@ class AdminSession(Base):
     )
 
 
+
+class SiteLoginToken(Base):
+    """Одноразовая ссылка входа на САЙТ — для любого пользователя бота.
+
+    Тот же принцип, что у `AdminLoginToken` (sha256, срок, гашение отметкой), но
+    отдельная таблица: админский вход на проде живёт своей жизнью, а роль на
+    сайте вычисляется при каждом запросе (`services/site_auth.py`), а не
+    фиксируется при входе. Команда в боте — `/login`.
+    """
+
+    __tablename__ = "site_login_tokens"
+    __table_args__ = (Index("ix_site_login_token_user_created", "user_id", "created_at"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("bot_users.id", ondelete="CASCADE"), nullable=False
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+
+
+class SiteLoginRequest(Base):
+    """Вход на сайт кнопкой «Войти через Telegram» (18.11.2026, `services/site_tg_login.py`).
+
+    Сайт заводит запрос → человек открывает бота по `t.me/<бот>?start=login_<nonce>`
+    и выбирает код, который видит на экране → сайт, опрашивающий по `poll`-токену,
+    получает сессию. Сессию берёт тот браузер, где нажали кнопку (PWA на iPhone,
+    встроенный браузер Telegram), а не тот, где откроется ссылка. Оба секрета —
+    sha256, как у `site_login_tokens`. Срок — `SITE_TG_LOGIN_TTL_MINUTES`.
+    """
+
+    __tablename__ = "site_login_requests"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    nonce_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    poll_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    # Код на экране сайта (2 цифры): в боте человек выбирает его из трёх —
+    # защита от «подтверди вход» по чужой ссылке.
+    code: Mapped[str] = mapped_column(String(4), nullable=False)
+    # pending → confirmed → consumed; или denied / истёк по expires_at.
+    status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
+    # Первый, кто открыл ссылку в боте: подтвердить может только он.
+    claimed_telegram_id: Mapped[int | None] = mapped_column(BigInteger)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("bot_users.id", ondelete="CASCADE"))
+    device: Mapped[str | None] = mapped_column(String(80))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Привязка Telegram к уже вошедшему аккаунту (вошёл по почте → «Подключить
+    # Telegram»): чей аккаунт начал запрос. NULL — обычный вход.
+    link_user_id: Mapped[int | None] = mapped_column(ForeignKey("bot_users.id", ondelete="CASCADE"))
+    # web — сессия в cookie; app — токен в ответе опроса (Bearer).
+    client: Mapped[str] = mapped_column(String(8), default="web", server_default="web", nullable=False)
+
+
+class UserIdentity(Base):
+    """Способ входа в аккаунт, кроме Telegram (задача 87): почта, позже телефон и Apple.
+
+    Аккаунт — строка `bot_users`; Telegram — её `telegram_id` (исторически и потому,
+    что бот ищет по нему на каждом апдейте). Остальные способы — здесь. Один адрес —
+    один аккаунт (`kind`, `value` уникальны); значение нормализовано (почта — в
+    нижнем регистре). Строка появляется только после подтверждения кодом.
+    """
+
+    __tablename__ = "user_identities"
+    # Один адрес — один аккаунт; один способ каждого вида на аккаунт (одна почта):
+    # инвариант держит база, а не только код слияния (`accounts.attach_email`).
+    __table_args__ = (
+        UniqueConstraint("kind", "value", name="uq_user_identity_kind_value"),
+        UniqueConstraint("user_id", "kind", name="uq_user_identity_user_kind"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("bot_users.id", ondelete="CASCADE"), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)  # email | phone | apple
+    value: Mapped[str] = mapped_column(String(254), nullable=False)
+    verified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class UserFavorite(Base):
+    """Избранное аккаунта (задача 88, `services/favorites.py`): общее для сайта,
+    приложения и (позже) бота. Гость держит избранное в localStorage; при входе сайт
+    переносит его сюда (`POST /me/favorites/import`), дальше источник правды — сервер.
+
+    `price_usd_at_add` — цена в момент добавления: «подешевело с тех пор, как вы
+    сохранили» и будущее уведомление «было → стало» (`last_notified_price_usd` —
+    своя дедупликация, не `sent_notifications`).
+    """
+
+    __tablename__ = "user_favorites"
+    __table_args__ = (Index("ix_user_favorites_user_added", "user_id", "added_at"),)
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("bot_users.id", ondelete="CASCADE"), primary_key=True)
+    listing_id: Mapped[int] = mapped_column(ForeignKey("listings.id", ondelete="CASCADE"), primary_key=True, index=True)
+    added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    price_usd_at_add: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+    notify_drop: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"), nullable=False)
+    last_notified_price_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+
+
+class AuthCode(Base):
+    """Код входа из письма (6 цифр) и ссылка из того же письма (задача 87, `services/email_login.py`).
+
+    В базе — только хэши: код и IP — HMAC с серверным ключом, ссылка — sha256. Код живёт
+    `EMAIL_CODE_TTL_MINUTES`; действуют `EMAIL_ACTIVE_CODES` последних кодов адреса,
+    `attempts` самого нового — счётчик окна попыток (`EMAIL_CODE_MAX_ATTEMPTS` на все
+    действующие коды). Строки — заодно журнал для лимитов на адрес, пару и IP.
+    """
+
+    __tablename__ = "auth_codes"
+    __table_args__ = (
+        Index("ix_auth_code_email_created", "email", "created_at"),
+        Index("ix_auth_code_ip_created", "ip_hash", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(254), nullable=False)
+    # login — вход/регистрация; link — привязать почту к вошедшему аккаунту.
+    purpose: Mapped[str] = mapped_column(String(8), nullable=False)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("bot_users.id", ondelete="CASCADE"))
+    code_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    link_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    ip_hash: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class SiteSession(Base):
+    """Сессия аккаунта (sha256 в базе, отзыв удалением): сайт — токен в httpOnly-куке
+    `sk_session`, приложение — refresh в `token_hash` + короткий access (`services/site_auth.py`).
+
+    Роль в сессии НЕ хранится: гость/пользователь/подписчик/админ считается
+    на каждом запросе по `bot_users` — истёкшая подписка или снятый флаг
+    админа действуют сразу, без перелогина.
+    """
+
+    __tablename__ = "site_sessions"
+    __table_args__ = (Index("ix_site_session_user", "user_id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("bot_users.id", ondelete="CASCADE"), nullable=False
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # «Chrome · Android» — грубая метка из User-Agent для списка устройств в
+    # профиле (services/site_auth.py::device_label); IP не храним.
+    device: Mapped[str | None] = mapped_column(String(80))
+    # web — токен в httpOnly-cookie; app — тот же токен в `Authorization: Bearer`
+    # (срок дольше и скользящий, лимит устройств — свой).
+    client: Mapped[str] = mapped_column(String(8), default="web", server_default="web", nullable=False)
+    # Чем вошли: link | button | email | email_link — для списка устройств.
+    method: Mapped[str | None] = mapped_column(String(16))
+    # Только app: `token_hash` — refresh-токен, здесь — текущий access (короткий)
+    # и прошлый refresh (повтор погашенного = кража → сессия закрывается).
+    access_hash: Mapped[str | None] = mapped_column(String(64), unique=True, index=True)
+    access_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    prev_token_hash: Mapped[str | None] = mapped_column(String(64), index=True)
+    rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Только app: когда текущее поколение токенов впервые использовано (запрос с новым
+    # access или refresh по новому refresh). NULL после ротации = ответ мог потеряться:
+    # повтор прошлого refresh ещё допустим (`site_auth.refresh_app_tokens`).
+    token_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
 class UserEvent(Base):
     """Лог событий воронки: старт → триал → оплата.
 
@@ -480,9 +698,14 @@ class UserFilter(Base, TimestampMixin):
     year_to: Mapped[int | None] = mapped_column(Integer)
     mileage_max_km: Mapped[int | None] = mapped_column(Integer)
     price_max_usd: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    # Цена «от» (задача 95, просьба владельца 23.11.2026: не видеть машины за $1000).
+    price_min_usd: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
     below_market_only: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     # Порог «ниже рынка» в процентах (5/10/15/20); NULL = глобальный BOT_BELOW_AVG_FACTOR.
     below_market_percent: Mapped[int | None] = mapped_column(Integer)
+    # Выгода в $ (задача 95): «ниже рынка минимум на $X» вдобавок к проценту —
+    # −20 % от $1500 это $300, такие пуши шумят. Только вместе с «ниже рынка».
+    below_market_min_usd: Mapped[int | None] = mapped_column(Integer)
     # Пропускать зарубежные объявления (city = страна: Китай, США...) — там цены без растаможки.
     # Legacy: до региональных фильтров. Новые фильтры вместо этого задают region.
     skip_foreign: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -492,6 +715,13 @@ class UserFilter(Base, TimestampMixin):
     # Группа марок (services/filter_presets.py::BRAND_GROUPS), напр. 'japan'.
     # Одно поле, а не N фильтров по марке: иначе пресет «Японцы» съел бы 4 слота.
     brand_group: Mapped[str | None] = mapped_column(String(16))
+    # Несколько марок (10.11.2026): id через запятую по возрастанию, только при
+    # двух и более — одна марка живёт в brand_id (services/filter_brands.py).
+    brand_ids: Mapped[str | None] = mapped_column(String(255))
+    # Несколько моделей (задача 102, 01.12.2026): пары «марка:модель» через
+    # запятую. Одна марка + одна модель — по-прежнему car_model_id, здесь NULL
+    # (services/filter_models.py).
+    car_model_ids: Mapped[str | None] = mapped_column(String(255))
     # «Не старше N лет» — год считается при матчинге, поэтому не устаревает,
     # в отличие от year_from. NULL = без ограничения.
     max_age_years: Mapped[int | None] = mapped_column(Integer)
@@ -561,6 +791,15 @@ class SentNotification(Base):
     # этого списка». Карточки (топ с фото, одиночные) и строки до выката — NULL:
     # вычислять список по близости sent_at и марке было бы хрупко.
     batch_id: Mapped[int | None] = mapped_column(Integer)
+    # Повтор «цена снижена» (задача 51). `price_usd` — цена в ПОСЛЕДНЕМ пуше
+    # этому человеку (исходном или повторе): с ней сравнивается следующее
+    # снижение, поэтому серия мелких снижений дойдёт, когда наберёт порог, а одно
+    # большое не придёт дважды. NULL — строка до выката, цену восстанавливает
+    # история (`price_drop.price_at_send`). `sent_at` при повторе не меняется:
+    # по нему считают итоги триала и счётчики фильтров.
+    price_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+    price_drop_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    price_drop_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
 class Payment(Base, TimestampMixin):
@@ -641,3 +880,158 @@ class AccessBlock(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+
+class LifetimeSeat(Base, TimestampMixin):
+    """Место «Основателя» — пожизненный доступ, ограниченный тираж (2 000 мест).
+
+    Одна строка = одна попытка купить место. Жизненный цикл:
+    `reserved` (заведён платёж, место держим `reserved_until`) → `active`
+    (webhook подтвердил оплату, выдан номер `seat_no`) → `revoked` (снято
+    вручную: возврат, нарушение правил). Просроченный резерв остаётся
+    `reserved` с прошедшим `reserved_until` и в подсчёт мест не входит.
+
+    Почему не колонка на `bot_users`: место — это товар с ценой, курсом,
+    этапом продажи и номером, а резерв нужен ДО оплаты (иначе 2 000 мест
+    продались бы с перебором: Finik подтверждает через минуты). Логика —
+    `services/lifetime.py`, разбор — `docs/payments/LIFETIME_SEATS.md`.
+    """
+
+    __tablename__ = "lifetime_seats"
+    __table_args__ = (
+        # Номер места уникален; у резерва его ещё нет.
+        Index(
+            "ux_lifetime_seats_seat_no",
+            "seat_no",
+            unique=True,
+            postgresql_where=text("seat_no IS NOT NULL"),
+            sqlite_where=text("seat_no IS NOT NULL"),
+        ),
+        # Одно действующее место на человека.
+        Index(
+            "ux_lifetime_seats_active_user",
+            "user_id",
+            unique=True,
+            postgresql_where=text("status = 'active'"),
+            sqlite_where=text("status = 'active'"),
+        ),
+        Index("ix_lifetime_seats_status_reserved", "status", "reserved_until"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("bot_users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    payment_id: Mapped[int | None] = mapped_column(
+        ForeignKey("payments.id", ondelete="SET NULL"), unique=True
+    )
+    status: Mapped[str] = mapped_column(String(16), nullable=False)  # reserved|active|revoked
+    seat_no: Mapped[int | None] = mapped_column(Integer)
+    stage: Mapped[int] = mapped_column(Integer, nullable=False)  # номер этапа цены (1, 2, 3)
+    price_usd: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    price_kgs: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    # Курс НБКР, по которому цена в $ переведена в сомы (NULL — цена в сомах задана явно).
+    fx_rate: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
+    origin: Mapped[str] = mapped_column(String(20), nullable=False)  # payment | manual
+    reserved_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    note: Mapped[str | None] = mapped_column(String(255))
+    # Закрытая группа основателей: когда бот одобрил заявку на вступление.
+    group_joined_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class WatchedListing(Base):
+    """Объявления, которые сайт недавно запрашивал по id (избранное в браузере).
+
+    Избранное живёт в localStorage — сервер не знает, у кого что лежит. Ручка
+    `/public/listings?ids=` отмечает здесь запрошенные id, а проверка «не снято
+    ли» (services/liveness.py) раз в полчаса сверяет их с источником. Без
+    пользователей и устройств — только id объявления и время запроса.
+    """
+
+    __tablename__ = "watched_listings"
+
+    listing_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class ListingPhotoHash(Base):
+    """Перцептивные хэши первых кадров объявления (services/photo_hashes.py, 19.11.2026).
+
+    Отдельной таблицей, а не колонкой `listings`: не трогаем горячую таблицу при
+    каждом хэшировании и выкате. Сами фото не храним — только dHash (64 бита) кадра.
+    `cover_url` — обложка, по которой считали: сменилась (продавец перезалил) —
+    хэшируем заново. `frames` = 0 — ни один кадр не скачался (повтор через сутки).
+    """
+
+    __tablename__ = "listing_photo_hashes"
+
+    listing_id: Mapped[int] = mapped_column(ForeignKey("listings.id", ondelete="CASCADE"), primary_key=True)
+    cover_url: Mapped[str | None] = mapped_column(Text)
+    # dHash кадров по порядку (целые 0..2^64-1); пропущенный кадр — не пишется.
+    hashes: Mapped[list[int]] = mapped_column(JSON, default=list, nullable=False)
+    frames: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    hashed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class ListingSameCar(Base):
+    """«Вероятно, та же машина» (services/same_car.py, план 18.11 № 20): пары
+    объявлений с совпавшим фото при той же марке, модели и годе. Пара лежит в обе
+    стороны (поиск по `listing_id`). Пересчитывается целиком раз в час worker-ом;
+    ничего не скрывает — только метка на сайте."""
+
+    __tablename__ = "listing_same_car"
+
+    listing_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    other_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # Наименьшее расстояние dHash между кадрами пары (0 — тот же снимок).
+    distance: Mapped[int] = mapped_column(Integer, nullable=False)
+    computed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class BestPin(Base):
+    """«Лучшее сейчас» на сайте: когда объявление последний раз стояло в первых
+    `BEST_TOP_SLOTS` местах (решение владельца 19.11.2026). Вытесненное новыми
+    находками не пропадает из карусели `BEST_PIN_HOURS` часов, а уезжает за первые
+    12 мест. Только сайт: витрина бота это не читает. Старые строки чистит сам
+    `public_feed.best_now`."""
+
+    __tablename__ = "best_pins"
+
+    listing_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    last_top_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+
+
+class BotShownListing(Base):
+    """Карточки, которые бот показал человеку не рассылкой (03.12.2026): витрина `/best`,
+    её первые 3 в `/start`. Нужна кнопкам карточек (`handlers._button_listing`):
+    «📷 Все фото», «Не то» работают, только если бот показывал это объявление этому
+    человеку — пуши и превью фильтра для этого уже лежат в `sent_notifications`.
+
+    Отдельная таблица, а не строки `sent_notifications`: та значит «прислано
+    рассылкой» — по ней matching не шлёт машину повторно, считаются итоги триала,
+    счётчики фильтров и «цена снижена»; показ в витрине не должен это менять. Одна
+    строка на пару (upsert обновляет `shown_at`), старше 90 дней чистит worker."""
+
+    __tablename__ = "bot_shown_listings"
+
+    telegram_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    listing_id: Mapped[int] = mapped_column(
+        ForeignKey("listings.id", ondelete="CASCADE"), primary_key=True
+    )
+    shown_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+
+
+@event.listens_for(Listing.seller_phone, "set")
+def _hash_seller_phone(target: Listing, value: str | None, _old: Any, _initiator: Any) -> None:
+    """Номер записан — обновить его признак; стёрт (None) — признак остаётся.
+
+    Одна точка вместо правки каждого пути записи (sync, лента lalafo, карточка):
+    новый путь не сможет «забыть» хэш. Bulk `update()` событие минует —
+    `bot/db.save_seller_phone` считает хэш сам."""
+    from app.services.phones import phone_hash
+
+    digest = phone_hash(value)
+    if digest is not None:
+        target.seller_phone_hash = digest

@@ -1,10 +1,32 @@
 import logging
+from datetime import date
 from functools import lru_cache
+from typing import Any
+from urllib.parse import urlsplit
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
+
+# Минимальная длина ключа токенов объявлений на боевом окружении (символов).
+LISTING_TOKEN_KEY_MIN_LENGTH = 16
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
+# Зарезервированные под примеры и тесты имена (RFC 2606/6761) — боевыми не бывают.
+_RESERVED_SUFFIXES = (".localhost", ".test", ".example", ".invalid", ".example.com", ".example.net", ".example.org")
+_RESERVED_HOSTS = {"example", "example.com", "example.net", "example.org"}
+
+
+def _is_public_https(url: str) -> bool:
+    """https-адрес не на локальной машине и не тестовый домен — признак боевого окружения."""
+    try:
+        parts = urlsplit(url.strip())
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return False
+    if parts.scheme != "https" or not host or host in _LOCAL_HOSTS or host in _RESERVED_HOSTS:
+        return False
+    return not host.endswith(_RESERVED_SUFFIXES)
 
 
 class Settings(BaseSettings):
@@ -38,7 +60,163 @@ class Settings(BaseSettings):
     default_max_items: int = 500
     default_sync_interval_minutes: int = 60
 
+    # Кэш ответов публичных справочников и аналитики (`core/cache.py`). Данные
+    # меняются раз в цикл бота (10 мин), так что 5 минут — безопасно. 0 = выкл.
     api_cache_ttl_seconds: int = 300
+    # Потолок записей в кэше: ключ = ручка + параметры, перебор параметров
+    # снаружи не должен раздуть память процесса.
+    api_cache_max_entries: int = 2000
+    # Сколько браузер/CDN может держать публичный GET (заголовок Cache-Control).
+    # Меньше серверного TTL: клиент не должен залипать на старых данных.
+    api_public_max_age_seconds: int = 60
+
+    # --- Внешний API: лимиты и защита (`core/ratelimit.py`, `core/http.py`) ----
+    # Swagger/OpenAPI. На проде выключать: схема — карта всех ручек для чужих.
+    api_docs_enabled: bool = True
+    # Swagger для внешнего разработчика на домене сайта (`api/partner_docs.py`):
+    # `/api/v1/docs`, только открытые наружу ручки, HTTP Basic. Формат —
+    # `логин:пароль,логин2:пароль2`. Пусто — ручки нет (404). Убрать человека —
+    # удалить его пару и перезапустить api.
+    partner_docs_users: str = ""
+    # Потолок тела запроса. Самый большой легитимный — webhook Finik (~1-2 КБ).
+    api_max_body_bytes: int = 65_536
+    # Выключатель лимитов целиком (аварийный, не для прода).
+    rate_limit_enabled: bool = True
+    # Токен-бакет на IP: N запросов в минуту в среднем, всплеск до BURST.
+    # public — справочники/дашборд; heavy — оценка и графики (тяжёлые SQL);
+    # admin — панель (экран делает 5-10 запросов разом, лимит щедрый).
+    rate_limit_public_per_minute: int = 120
+    rate_limit_public_burst: int = 60
+    rate_limit_heavy_per_minute: int = 30
+    rate_limit_heavy_burst: int = 15
+    rate_limit_admin_per_minute: int = 600
+    rate_limit_admin_burst: int = 200
+    # Общий на всех потолок тяжёлых ручек: распределённый скрейпинг с сотни IP
+    # не должен положить базу, даже если каждый IP в своей норме. 0 = без него.
+    rate_limit_heavy_global_per_minute: int = 600
+    # Серверный рендер сайта из кэша (Nuxt swr, 18.11.2026): кэшированный рендер
+    # не знает IP посетителя (Nitro передаёт ему только cookie), и все его запросы
+    # пришли бы с одного адреса контейнера web. Сайт подписывает их заголовком
+    # `X-SSR-Key` = SSR_SHARED_KEY (тот же в NUXT_API_SSR_KEY у web); такие запросы
+    # БЕЗ X-Forwarded-For считаются отдельным ведром «ssr» со своим лимитом.
+    # Пусто — выключено (всё как раньше, по IP).
+    ssr_shared_key: str = ""
+    rate_limit_ssr_per_minute: int = 1200
+    rate_limit_ssr_burst: int = 300
+    # Медленный запрос — warning в лог (с X-Request-ID), чтобы видеть, что
+    # тормозит, до того как начнутся таймауты. 0 = не логировать.
+    api_slow_request_ms: int = 1500
+    # Потолок одного SQL-запроса из API (мс). База общая с ботом и worker:
+    # тяжёлый запрос снаружи не должен держать её дольше этого. Ставится только
+    # соединениям процесса `api` (main.py); бот и worker его не получают —
+    # у rebuild-stats запросы законно длинные. 0 = без потолка.
+    api_statement_timeout_ms: int = 10_000
+
+    # --- Публичный сайт (services/public_feed.py, api/public/) -----------------
+    # Адрес сайта: канонические ссылки, Open Graph, sitemap. Пока sslip.io,
+    # переезд на свой домен — только смена переменной (PLATFORM_ADR.md § Домен).
+    site_url: str = ""
+    # Порог раскраски «выгодно / в рынке / дорого» по отклонению от средней, %.
+    public_deal_threshold_percent: float = 5.0
+    # Кэш ленты короче общего: она пополняется каждые 10 минут, и «Новые» не
+    # должны запаздывать на полный TTL справочников.
+    public_feed_cache_seconds: int = 60
+    # Прогрев кэша главной сайта (services/warmup.py): раз в N секунд пересчитываем
+    # ленту/счётчик/«лучшее»/справочники ДО истечения TTL, чтобы посетитель не ждал
+    # холодного запроса. 0 — выключить.
+    public_warmup_interval_seconds: int = 45
+    # Новые объявления появляются в ленте сайта по одному за это время после
+    # обхода (sync._schedule_feed_reveal); 0 — сразу, как раньше.
+    site_feed_spread_seconds: int = 300
+    public_feed_max_limit: int = 48
+    # Вход на сайт через бота (`/login`): срок ссылки.
+    site_login_token_ttl_minutes: int = 10
+    # Вход кнопкой «Войти через Telegram»: сколько живёт запрос входа (подтвердить в
+    # боте и вернуться на сайт), `services/site_tg_login.py`.
+    site_tg_login_ttl_minutes: int = 5
+    # Сессия сайта (cookie): дней без визита до выхода — срок скользящий,
+    # продлевается при использовании (задача 87, 03.12.2026; было 7 дней от входа).
+    site_session_ttl_days: int = 15
+    # Права админа на сайте — часов с момента входа (было: вся сессия админа 1 ч).
+    # Дальше сессия жива, но роль — как у обычного аккаунта, пока не войдёт заново.
+    site_admin_fresh_hours: int = 12
+    # Устройств (сессий) на пользователя сайта: новый вход выбивает самое
+    # старое — подписку не раздать на всех (решение владельца 11.11.2026).
+    site_max_sessions: int = 2
+    # Приложение (задача 87): access-токен в `Authorization: Bearer` (минуты) и
+    # refresh (дни без использования; одноразовый, ротация). Лимит устройств —
+    # отдельно от браузеров: сайт + приложение не выбивают друг друга.
+    site_app_access_ttl_minutes: int = 15
+    site_app_refresh_ttl_days: int = 15
+    site_app_max_sessions: int = 2
+    # Избранное в аккаунте (задача 88): сколько машин хранить по ролям. Гость — в
+    # localStorage браузера (50, держит сайт). Лишнее не отрезается молча — 409.
+    site_favorites_user_limit: int = 200
+    site_favorites_subscriber_limit: int = 1000
+
+    # --- Вход по почте: код из письма (задача 87, services/email_login.py) -----
+    # Пусто — вход по почте выключен (ручки отвечают 503). `console` — письмо
+    # пишется в лог (ТОЛЬКО разработка: код виден в логах), `smtp` — отправка.
+    mail_backend: str = ""
+    mail_from: str = ""  # «SKUPKA <no-reply@домен>»; домен — с SPF/DKIM/DMARC
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_starttls: bool = True  # 587 + STARTTLS; для 465 — smtp_ssl
+    smtp_ssl: bool = False
+    smtp_timeout_seconds: float = 15.0
+    email_code_ttl_minutes: int = 10
+    # Неверных попыток на «окно» активных кодов адреса (не на каждый код): исчерпали —
+    # гаснут все активные коды адреса; новый код открывает новое окно.
+    email_code_max_attempts: int = 5
+    # Сколько последних неиспользованных кодов адреса действуют одновременно (письма
+    # приходят с задержкой — человек мог ввести код из предыдущего).
+    email_active_codes: int = 3
+    # Повтор письма на тот же адрес — не раньше чем через N секунд; потолки в сутках:
+    # на пару (адрес, IP), общий на адрес (чужие запросы с других IP не должны запереть
+    # владельцу вход его же адресом) и на IP. У `purpose=link` счётчики отдельные от
+    # login. Считаются по `auth_codes` в базе, а не в памяти процесса: переживают
+    # рестарт и годятся для нескольких воркеров.
+    email_resend_seconds: int = 60
+    email_pair_sends_per_day: int = 5
+    email_sends_per_day: int = 30
+    email_ip_sends_per_hour: int = 10
+    email_ip_sends_per_day: int = 30
+    # Фильтры уведомлений с сайта (`api/me_filters.py`): пауза между изменениями
+    # одного человека и потолок в час (создать/изменить/удалить) — сайт не должен
+    # стать способом дёргать базу и бота сериями; сообщение «фильтр изменён на
+    # сайте» в бота — не чаще раза в N минут (серия правок ≠ серия сообщений).
+    site_filter_write_pause_seconds: int = 5
+    site_filter_writes_per_hour: int = 30
+    site_filter_bot_notify_minutes: int = 10
+    # Предпросмотр фильтра уведомлений без подписки: расчётов в сутки на
+    # человека (тяжёлый запрос) — и без самих машин, только цифры.
+    site_filter_preview_free_per_day: int = 30
+    # Описание lalafo по открытию страницы авто — запрос через платный прокси.
+    # Выключено: описание пишет обход из карточки, которую он и так берёт.
+    site_description_lalafo_on_demand: bool = False
+    # Живая проверка «не снято ли» (services/liveness.py, 12.11.2026): снятое —
+    # из «Лучшего», избранного и со страницы авто раньше, чем дойдёт обход.
+    liveness_enabled: bool = True
+    liveness_lalafo: bool = True  # lalafo — через прокси (~4–9 КБ на карточку)
+    liveness_best_minutes: int = 5  # «Лучшее сейчас» на сайте
+    liveness_watched_minutes: int = 30  # избранное (id из /public/listings?ids=)
+    liveness_watched_hours: int = 24  # сколько помним запрошенные id
+    liveness_open_minutes: int = 60  # страница авто по открытию
+    liveness_max_per_pass: int = 200
+
+    # Хэши фото для поиска той же машины (services/photo_hashes.py, 19.11.2026):
+    # первые кадры активных объявлений, только хэш. CDN mashina и lalafo
+    # отдают картинки без прокси; входящий трафик Lightsail бесплатный.
+    photo_hash_enabled: bool = True
+    photo_hash_frames: int = 3
+    photo_hash_requests_per_second: float = 5.0
+    photo_hash_batch: int = 100
+    # Пары «вероятно, та же машина» (services/same_car.py): порог dHash из замера 19.11
+    # (та же машина 0–4, разные 16–31) и как часто пересчитывать.
+    same_car_max_distance: int = 8
+    same_car_rebuild_minutes: int = 60
 
     cors_origins: str = "http://localhost:5173,http://localhost:5174,http://localhost:5175"
 
@@ -78,12 +256,14 @@ class Settings(BaseSettings):
     # пресеты «КР»/«Бишкек»). 20% — выбор 52% пользователей и самый тихий вариант;
     # перед сменой — замер объёма: `cli.py preset-volume`.
     bot_base_filter_percent: int = 20
-    # Слать в рассылке только объявления с полными данными: марка, модель, год
-    # и правдоподобный пробег (`matching.is_complete_listing`). Витрина и превью
-    # нового фильтра требуют этого всегда — это первое, что видит человек.
-    # Замер 21.10.2026 (локально, новичок с базовым фильтром): из 54 пушей у 35
-    # не было пробега — на lalafo он пуст у ~43% объявлений. False — как раньше.
-    bot_require_complete_listings: bool = True
+    # Пуши — только объявления с настоящим фото (`images.real_photo`: заглушка
+    # mashina не фото). Пробег для пуша НЕ обязателен (решение владельца
+    # 02.11.2026, вместо прежнего BOT_REQUIRE_COMPLETE_LISTINGS): пуши идут по
+    # всем пробегам и без пробега — рынок для них считается по всем пробегам
+    # модели и года. Превью нового фильтра — по тем же правилам. Полные данные
+    # (`matching.is_complete_listing`) требует только витрина «Лучшее сейчас».
+    # False — без проверки фото.
+    bot_push_require_photo: bool = True
     # Скидка к рынку больше этого — почти всегда не находка, а ошибка цены,
     # аренда или «цена за долю» (Lexus ES 2020 за $1800 = «−93%»). Такие не
     # шлём и не показываем нигде. 0 = без отсечки.
@@ -91,7 +271,19 @@ class Settings(BaseSettings):
     # Витрина «Лучшее сейчас» (01.11.2026): машины не старше стольких лет —
     # у старых (1993 г., 450 тыс. км) средняя по рынку шумная, и они забивали
     # топ «скидками» 50–59%. 0 = без ограничения.
-    bot_showcase_max_age_years: int = 20
+    bot_showcase_max_age_years: int = 21  # 2005+ допускаются при хорошем скоре (best_picks)
+    # «Лучшее сейчас» (сайт `/public/best` и бот `/best`) — общий скоринг
+    # `services/best_picks.py`, описание — `docs/planning/BEST_PICKS.md`.
+    best_min_photos: int = 3
+    best_new_age_years: int = 8  # «новая» = не старше 8 лет (2018+ в 2026)
+    best_new_slots: int = 5  # первые N мест — новые машины
+    best_min_year: int = 2005  # старше — не берём вообще
+    best_old_min_score: float = 0.55  # не новые — только с хорошим скором
+    best_max_per_model: int = 2
+    # Сайт: первые N мест — свежий расчёт; вытесненные оттуда держатся в карусели ещё
+    # `best_pin_hours` часов, уже за этими местами (решение владельца 19.11.2026).
+    best_top_slots: int = 12
+    best_pin_hours: int = 12
     # Потолок пушей одному чату за цикл — ПО ТАРИФУ (`plans.effective_tier`):
     # full = группа/триал/платный полный, delayed = платный медленный (и фолбэк).
     # Сверх лимита объявление пропускаем без записи в sent_notifications — придёт
@@ -103,6 +295,20 @@ class Settings(BaseSettings):
     # Старое имя BOT_MAX_NOTIFICATIONS_PER_USER_PER_CYCLE больше не читается.
     bot_max_notifications_per_user_per_cycle_full: int = 50
     bot_max_notifications_per_user_per_cycle_delayed: int = 20
+    # Повтор «цена снижена» (задача 51, решение владельца 27.11.2026): машина,
+    # которая уже приходила человеку, приходит ещё раз, если подешевела заметно —
+    # на `min_usd` И на `min_percent` от цены в прошлом пуше этому человеку.
+    # Только фильтрам с маркой/моделью или «ниже рынка» («все авто» — нет).
+    # Первый повтор — не раньше `first_delay_minutes` после исходного пуша
+    # (продавец часто правит цену сразу после подачи), дальше — не чаще раза в
+    # `repeat_hours`. Снижение старше `window_hours` уже не новость.
+    # Выключено по умолчанию: включать после замера `cli.py price-drop-volume`.
+    bot_price_drop_enabled: bool = False
+    bot_price_drop_min_usd: float = 100.0
+    bot_price_drop_min_percent: float = 3.0
+    bot_price_drop_first_delay_minutes: int = 60
+    bot_price_drop_repeat_hours: int = 24
+    bot_price_drop_window_hours: int = 24
     # Разовая подборка сразу после создания фильтра — противовес точке отсчёта
     # (без неё человек сидит в тишине до первой новой машины).
     # 3, а не 10: превью — доказательство «фильтр работает», а не лента; десять
@@ -141,6 +347,29 @@ class Settings(BaseSettings):
     # под спойлером, только номер — без имени. false = прежняя кнопка
     # «Связаться на сайте» и без запроса страницы mashina ради номера.
     bot_seller_phone_enabled: bool = True
+    # Ключ HMAC признака номера `listings.seller_phone_hash` (18.11.2026,
+    # services/phones.py). Секрет: с ним номер подбирается перебором. Пусто —
+    # признак не считается. Сменить ключ = все признаки разойдутся со старыми.
+    seller_phone_hash_key: str = ""
+    # Токен объявления (03.12.2026, services/public_ids.py): единственный id объявления
+    # наружу — сайт, API, приложение, кнопки бота. Ключ шифрования id — СЕКРЕТ, НЕ
+    # МЕНЯТЬ после запуска (все выданные ссылки перестанут открываться). Боевое окружение
+    # (`is_production`) без ключа или с ключом короче 16 символов не стартует; локально
+    # пусто — ключ разработки с предупреждением в логе (openssl rand -base64 32).
+    listing_token_key: str = ""
+    # Старые ссылки (services/numeric_links.py): алфавит Sqids, по которому сайт
+    # выдавал ссылки 18.11–03.12 (только чтобы их узнавать), и последний день, когда
+    # старые ссылки (Sqids и числа) ещё принимаются. Пусто/прошло — только токены.
+    public_id_alphabet: str = ""
+    legacy_refs_until: date | None = None
+    # В окне перехода: старых адресов в сутки с IP (число — ещё и только отправленное
+    # ботом) и старых id в `?ids=`/импорте избранного в сутки с IP.
+    numeric_link_daily_limit: int = 30
+    numeric_ids_daily_limit: int = 100
+    # Фото в Telegram файлом, скачанным самим ботом (18.11.2026): Telegram
+    # запоминает неудачную загрузку по ссылке и потом отвечает из кэша ошибки.
+    # false = прежнее поведение (только ссылка, потом ссылка с ?cb=).
+    bot_photo_upload_enabled: bool = True
     # Защита от частых нажатий (план 01.11.2026, п. К).
     # Потоки: каждый запрос бота к базе идёт через пул потоков. Пул Python по
     # умолчанию — min(32, CPU+4) = 6 на проде, и медленный источник по нажатию
@@ -221,6 +450,30 @@ class Settings(BaseSettings):
     # гасим сами: pending старше этого срока -> expired.
     payment_pending_ttl_hours: int = 6
 
+    # --- Пожизненный доступ «Основатель» (ограниченный тираж) -----------------
+    # Цены и этапы — в коде (`services/lifetime.py::STAGES`), как у тарифов:
+    # здесь только выключатели и операционные параметры. Разбор —
+    # `docs/payments/LIFETIME_SEATS.md`.
+    # Главный выключатель продажи. false = кнопки нет, платёж не заводится;
+    # уже купленные места работают всегда (доступ не зависит от флага).
+    lifetime_sale_enabled: bool = False
+    # Начало продажи по бишкекскому времени, ISO без зоны: "2026-12-04T10:00".
+    # Пусто = сразу при включённом флаге. До начала кнопка показывает дату.
+    lifetime_sale_starts_at: str = ""
+    # Тираж. Менять только вверх: номера уже выданных мест не пересчитываются.
+    lifetime_seats_total: int = 2000
+    # Сколько держим место за тем, кто нажал «Оплатить» и ещё не заплатил.
+    # Без резерва последние места продались бы с перебором: Finik подтверждает
+    # оплату через минуты, а нажимают одновременно десятки людей.
+    # Не меньше срока жизни ссылки Finik (FINIK_PAYMENT_LIFETIME_SECONDS=3600):
+    # иначе человек оплатит по живой ссылке уже отданное место (перебор).
+    lifetime_reservation_minutes: int = 60
+    # Закрытая группа основателей (необязательно). Бот — админ группы с правом
+    # приглашать; ссылка создаётся с «заявкой на вступление», бот одобряет
+    # только владельцев места. Пусто = группы нет, остальное работает.
+    lifetime_group_chat_id: str = ""
+    lifetime_group_invite_link: str = ""
+
     # --- Админ-панель ---------------------------------------------------------
     # Публичный адрес панели, напр. https://admin.example.kg (без хвостового /).
     # Пусто = вход выключен целиком: /admin в боте молчит даже для админа. Это
@@ -250,6 +503,12 @@ class Settings(BaseSettings):
     referral_max_bonuses: int = 1
 
     scheduler_timezone: str = "Asia/Bishkek"
+    # Сигнал «парсер молчит» (задача 44, `services/parser_alert.py`): нет новых
+    # объявлений от источника столько минут внутри окна бота → сообщение в рабочий
+    # чат (`ops_alert_chat_id`, вида -100…; пусто — админам is_superuser в личку).
+    # 0 — выключено.
+    parser_alert_silence_minutes: int = 60
+    ops_alert_chat_id: str = ""
     bot_active_start_hour: int = 8  # fresh-циклы бота только в окне [start, end)
     bot_active_end_hour: int = 24  # 24 = до полуночи
     # Ежедневное напоминание «вы на паузе, включить?» — не раньше этого часа
@@ -263,7 +522,23 @@ class Settings(BaseSettings):
     # Полная — worker раз в сутки ночью, с full_scan_hour до начала окна бота
     # (~550 запросов, ~20 мин); выключатель — MASHINA_FUEL_FULL_ENABLED=false.
     mashina_fuel_fresh_pages: int = 1
+    # Дата обновления у продавца (задача 99, services/source_dates.py): после
+    # fresh-обхода mashina — столько страниц «последние 100 по upped_at» по всем
+    # маркам (fresh идёт по created_at и поднятые старые не видит). 0 — выключено.
+    mashina_ups_fresh_pages: int = 1
+    # Первый «ups» после старта бота или ночной паузы (перерыв дольше двух циклов
+    # BOT_FRESH_INTERVAL_MINUTES): 100 поднятий ≈ 3 ч днём, за ночь их больше —
+    # берём столько страниц, дальше снова mashina_ups_fresh_pages.
+    mashina_ups_catchup_pages: int = 5
     mashina_fuel_full_enabled: bool = True
+    # Привод mashina — разметка по спискам API, как топливо (services/drive_labeling.py).
+    # 0 страниц — свежая разметка в боте выключена; полная идёт ночью вместе с топливом.
+    mashina_drive_fresh_pages: int = 1
+    mashina_drive_full_enabled: bool = True
+    # Растаможка mashina — разметка по спискам API `is_customs_cleared` (services/customs_labeling.py).
+    # 0 страниц — свежая разметка в боте выключена; полная идёт ночью вслед за приводом.
+    mashina_customs_fresh_pages: int = 1
+    mashina_customs_full_enabled: bool = True
     full_scan_brand_pause_seconds: int = 60
     full_scan_page_size: int = 100
     full_scan_max_pages: int = 100
@@ -280,11 +555,11 @@ class Settings(BaseSettings):
     stale_listing_days: int = 30
     # Отсев выбросов цены по когорте «модель+год» при построении агрегатов: в
     # когортах ≥ outlier_min_cohort исключаем цены вне [median/K, median*K],
-    # K = outlier_price_median_multiple. K=4 сохраняет легитимный разброс по
+    # K = outlier_price_median_multiple. K=3 (было 4, решение 18.11.2026) сохраняет разброс по
     # комплектациям/пробегу, но режет мусор в десятки раз (Accord 2003 за $520k).
     # Когорты меньше порога не трогаем — там граница неосмысленна (полагаемся на
     # абсолютный предохранитель price_implausibly_high в нормализаторе).
-    outlier_price_median_multiple: float = 4.0
+    outlier_price_median_multiple: float = 3.0
     outlier_min_cohort: int = 5
     # Точечный валидатор lalafo: мы видим только новейшие 50 на марку, поэтому
     # живое объявление со временем уходит из ленты навсегда. Карточка отвечает
@@ -298,6 +573,48 @@ class Settings(BaseSettings):
     # вслепую, треть — живые. 3000 карточек ≈ 80 мин через прокси, ~25 МБ трафика.
     lalafo_validate_after_days: int = 3
     lalafo_validate_max_per_run: int = 3000
+
+    @model_validator(mode="before")
+    @classmethod
+    def _empty_env_is_unset(cls, data: Any) -> Any:
+        """Пустая переменная (`LEGACY_REFS_UNTIL=`) у нестроковых полей = не задана.
+
+        pydantic не превращает '' в None/дату/число и роняет `get_settings()` — а в
+        `.env.example` такие строки стоят пустыми. Optional-поле получает None,
+        остальные (int/float/bool/date) — значение по умолчанию. Строки не трогаем:
+        пустая строка у них — законное значение («выключено»)."""
+        if not isinstance(data, dict):
+            return data
+        cleaned = dict(data)
+        for name, value in data.items():
+            if not (isinstance(value, str) and value.strip() == ""):
+                continue
+            field = cls.model_fields.get(name) or cls.model_fields.get(str(name).lower())
+            if field is None or field.annotation is str:
+                continue
+            del cleaned[name]
+        return cleaned
+
+    @model_validator(mode="after")
+    def _require_listing_token_key_in_production(self) -> "Settings":
+        """Без ключа токены объявлений считаются ключом разработки из открытого кода —
+        любой расшифрует токен в id и переберёт базу. На боевом окружении падаем на
+        старте (все сервисы читают настройки при запуске), а не молча."""
+        key = self.listing_token_key.strip()
+        if self.is_production and len(key) < LISTING_TOKEN_KEY_MIN_LENGTH:
+            raise ValueError(
+                "LISTING_TOKEN_KEY пуст или короче "
+                f"{LISTING_TOKEN_KEY_MIN_LENGTH} символов на боевом окружении "
+                "(SITE_URL/PUBLIC_BASE_URL/ADMIN_PANEL_URL — https не localhost). "
+                "Сгенерировать: openssl rand -base64 32; после запуска НЕ МЕНЯТЬ."
+            )
+        return self
+
+    @property
+    def is_production(self) -> bool:
+        """Боевое окружение: хотя бы один публичный адрес — https и не localhost.
+        Локально (пусто, http://localhost) и в тестах — нет."""
+        return any(_is_public_https(url) for url in (self.site_url, self.public_base_url, self.admin_panel_url))
 
     @model_validator(mode="after")
     def _warn_if_lag_eats_the_lookback_window(self) -> "Settings":
@@ -391,6 +708,9 @@ class Settings(BaseSettings):
     def admin_panel_enabled(self) -> bool:
         """Панель включена, только когда известен её публичный адрес."""
         return bool(self.admin_panel_url)
+
+    def site_login_url(self, token: str) -> str:
+        return f"{self.site_url.rstrip('/')}/login?t={token}"
 
     def admin_login_url(self, token: str) -> str:
         return f"{self.admin_panel_url.rstrip('/')}/login?t={token}"

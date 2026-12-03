@@ -36,11 +36,14 @@ from app.models import (
     AccessBlock,
     Payment,
     SentNotification,
+    SiteSession,
     UserBlock,
     UserEvent,
     UserFilter,
 )
 from app.services.access_schedule import full_speed_starts_at, schedule_for_user
+from app.services.filter_brands import unpack_brand_ids
+from app.services.filter_models import filter_model_pairs, group_models_by_brand
 from app.services.plans import effective_tier
 from app.services.subscription import is_subscription_active
 from app.services.trial import is_trial_active, trial_used
@@ -241,8 +244,23 @@ def get_user(session: Session, user_id: int) -> dict:
     filters = session.scalars(
         select(UserFilter).where(UserFilter.user_id == user.id).order_by(UserFilter.id)
     ).all()
-    brand_names = _names(session, Brand, {f.brand_id for f in filters if f.brand_id})
-    model_names = _names(session, CarModel, {f.car_model_id for f in filters if f.car_model_id})
+    brand_names = _names(
+        session,
+        Brand,
+        {f.brand_id for f in filters if f.brand_id} | {i for f in filters for i in unpack_brand_ids(f.brand_ids)},
+    )
+    model_names = _names(session, CarModel, {m for f in filters for _, m in filter_model_pairs(f)})
+    pair_brands = {b for f in filters for b, _ in filter_model_pairs(f) if b and b not in brand_names}
+    if pair_brands:
+        brand_names = {**brand_names, **_names(session, Brand, pair_brands)}
+
+    def models_by_brand(item: UserFilter) -> list[tuple[str, list[str]]]:
+        many = sorted((i for i in unpack_brand_ids(item.brand_ids) if i in brand_names), key=lambda i: brand_names[i])
+        brands = [(i, brand_names[i]) for i in many] or (
+            [(item.brand_id, brand_names.get(item.brand_id, ""))] if item.brand_id else []
+        )
+        models = [(b, brand_names.get(b, ""), model_names[m]) for b, m in filter_model_pairs(item) if m in model_names]
+        return group_models_by_brand(brands, sorted(models, key=lambda x: (x[1].lower(), x[2].lower())))
 
     blocks = session.scalars(
         select(UserBlock).where(UserBlock.user_id == user.id).order_by(UserBlock.id)
@@ -284,6 +302,17 @@ def get_user(session: Session, user_id: int) -> dict:
         session.scalar(select(func.count(BotUser.id)).where(BotUser.referrer_id == user.id)) or 0
     )
     referrer = session.get(BotUser, user.referrer_id) if user.referrer_id else None
+    # Оплачено всего — по валютам, только прошедшие оплаты (status=paid).
+    paid_total: dict[str, float] = {}
+    for item in payments:
+        if item.status == "paid":
+            paid_total[item.currency] = round(paid_total.get(item.currency, 0.0) + float(item.amount), 2)
+    # Действующие входы на сайт (истёкшие — не показываем): устройство и время, без IP/токена.
+    site_sessions = session.scalars(
+        select(SiteSession)
+        .where(SiteSession.user_id == user.id, SiteSession.expires_at > now)
+        .order_by(SiteSession.created_at.desc())
+    ).all()
 
     return {
         "id": user.id,
@@ -329,6 +358,8 @@ def get_user(session: Session, user_id: int) -> dict:
                     year_to=item.year_to,
                     mileage_max_km=item.mileage_max_km,
                     price_max_usd=float(item.price_max_usd) if item.price_max_usd else None,
+                    price_min_usd=float(item.price_min_usd) if item.price_min_usd else None,
+                    below_market_min_usd=item.below_market_min_usd,
                     below_market_only=item.below_market_only,
                     below_market_percent=item.below_market_percent,
                     skip_foreign=item.skip_foreign,
@@ -336,6 +367,10 @@ def get_user(session: Session, user_id: int) -> dict:
                     brand_group=item.brand_group,
                     max_age_years=item.max_age_years,
                     fuel_groups=item.fuel_groups,
+                    brand_names=sorted(
+                        brand_names[i] for i in unpack_brand_ids(item.brand_ids) if i in brand_names
+                    ),
+                    models_by_brand=models_by_brand(item),
                 ),
             }
             for item in filters
@@ -373,6 +408,18 @@ def get_user(session: Session, user_id: int) -> dict:
             "sent_count": notifications_count,
             "last_sent_at": _aware(last_notification_at),
         },
+        "start_source": user.start_source,
+        "paused_at": _aware(user.paused_at),
+        "paid_total": paid_total,
+        "site_sessions": [
+            {
+                "device": item.device,
+                "created_at": _aware(item.created_at),
+                "last_seen_at": _aware(item.last_seen_at),
+                "expires_at": _aware(item.expires_at),
+            }
+            for item in site_sessions
+        ],
     }
 
 

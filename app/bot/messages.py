@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import html
+from collections.abc import Sequence
 from datetime import timezone
 from zoneinfo import ZoneInfo
 
 from app.bot.digest import OTHER_BRANDS_LABEL
 from app.bot.matching import PendingNotification, is_foreign
+from app.bot.price_drop import drop_line
 from app.core.config import get_settings
 from app.services.fuel import fuel_groups_label
 from app.services.phones import display_phone
 from app.services.access_schedule import ScheduleEntry
+from app.services.filter_brands import brands_label
+from app.services.filter_models import models_label
 from app.services.filter_presets import brand_group_label
 from app.services.plans import PLANS, TIER_DELAYED, Plan
 from app.services.regions import REGION_LABELS
@@ -98,6 +102,58 @@ SUBSCRIPTION_REQUIRED_TEXT = (
 SUBSCRIPTION_UNAVAILABLE_TEXT = (
     "⏳ Оплата подписки временно недоступна. Попробуйте позже или напишите администратору."
 )
+
+
+def site_login_text(ttl_minutes: int) -> str:
+    """Ссылка входа на сайт. Срок и одноразовость — прямо, как у админки."""
+    return (
+        "🌐 Вход на сайт\n\n"
+        f"Ссылка действует {ttl_minutes} мин и открывается один раз.\n"
+        "С подпиской на сайте открываются графики и аналитика рынка."
+    )
+
+
+def site_login_prompt_text(device: str | None, created_at, *, link: bool = False,
+                           link_email: str | None = None) -> str:
+    """Подтверждение входа кнопкой «Войти через Telegram»: где и когда начат вход.
+
+    `link` — не вход, а привязка: аккаунт с сайта (вошли по почте `link_email`)
+    вольётся в этот Telegram, и по той почте станут входить в аккаунт человека. Текст
+    нарочно не похож на вход — подтверждающий должен понимать, что отдаёт.
+    """
+    where = device or "неизвестное устройство"
+    if link:
+        target = f"почту {link_email}" if link_email else "аккаунт с сайта"
+        return (
+            f"🔗 Привязать {target} к вашему Telegram?\n\n"
+            f"Устройство: {where}\n"
+            f"Время: {_local_dt(created_at)}\n\n"
+            "После этого по этой почте можно будет входить в ваш аккаунт SKUPKA — "
+            "с вашей подпиской, фильтрами и избранным.\n\n"
+            "⚠️ Если привязку начинали не вы — не нажимайте код, нажмите «Это не я». "
+            "Никому не пересылайте эту ссылку.\n\n"
+            "Если это вы — нажмите код, который показан на экране сайта."
+        )
+    return (
+        "🌐 Вход на сайт SKUPKA\n\n"
+        f"Устройство: {where}\n"
+        f"Время: {_local_dt(created_at)}\n\n"
+        "Нажмите код, который показан на экране сайта.\n"
+        "Если вход начинали не вы — нажмите «Это не я»: никому не пересылайте эту ссылку."
+    )
+
+
+SITE_LOGIN_RESULT_TEXTS = {
+    "confirmed": "✅ Готово — вернитесь на сайт.",
+    "denied": "Отменено. Если это были вы — начните заново на сайте: «Войти через Telegram».",
+    "expired": "Ссылка входа устарела. Нажмите «Войти через Telegram» на сайте ещё раз.",
+    "used": "Эта ссылка входа уже использована. Нажмите «Войти через Telegram» на сайте ещё раз.",
+    "unknown": "Ссылка входа не найдена. Нажмите «Войти через Telegram» на сайте ещё раз.",
+    "admin_link": (
+        "⛔ Telegram администратора нельзя привязать к другому аккаунту. Привязка отменена — "
+        "если её начинали не вы, ничего делать не нужно."
+    ),
+}
 
 
 def admin_login_text(ttl_minutes: int) -> str:
@@ -651,6 +707,7 @@ def status_text(
     schedule: tuple[ScheduleEntry, ...] | list[ScheduleEntry] = (),
     tier: str | None = None,
     paused_at=None,
+    lifetime_seat_no: int | None = None,
 ) -> str:
     """Мой доступ. Подписчику показываем РАСПИСАНИЕ, а не только дату.
 
@@ -662,6 +719,12 @@ def status_text(
     `paused_at` — пауза (/pause): строка о ней идёт ПЕРВОЙ, это и есть ответ на
     «почему тихо».
     """
+    if lifetime_seat_no is not None:
+        # Расписание до 2100 года и «продлить» основателю не показываем.
+        text = lifetime_status_text(lifetime_seat_no)
+        if paused_at is not None:
+            return f"⏸ Уведомления на паузе с {_local_dt(paused_at)}. Включить: /play\n\n{text}"
+        return text
     text = _access_status_text(
         access_status=access_status,
         expires_at=expires_at,
@@ -737,6 +800,82 @@ def paid_text(plan: Plan, expires_at, full_speed_from=None) -> str:
 
 def _fmt_int(value: int) -> str:
     return f"{value:,}".replace(",", " ")
+
+
+# --- Пожизненный доступ «Основатель» (`services/lifetime.py`) -----------------
+# Тексты — черновик основы: финальные формулировки и «что входит / что будет,
+# если сервис изменится» — за владельцем (`docs/payments/LIFETIME_SEATS.md`).
+
+def lifetime_button_label(state) -> str:
+    """Кнопка в /subscribe: цена в $ и в сомах + сколько мест осталось."""
+    return (
+        f"♾ Навсегда · ${_fmt_int(int(state.stage.price_usd))} "
+        f"({_fmt_int(int(state.price_kgs))} сом) · осталось {_fmt_int(state.left)}"
+    )
+
+
+def lifetime_offer_text(state) -> str:
+    """Экран предложения: условия ДО заведения платежа."""
+    lines = [
+        "♾ <b>Пожизненный доступ «Основатель»</b>",
+        "",
+        f"Мест всего {_fmt_int(state.total)}, осталось <b>{_fmt_int(state.left)}</b>.",
+        f"Цена сейчас: <b>${_fmt_int(int(state.stage.price_usd))}</b> "
+        f"= {_fmt_int(int(state.price_kgs))} сом (курс НБКР на сегодня).",
+    ]
+    if state.stage_ends_at is not None:
+        lines.append(
+            f"Эта цена действует до {_local_dt(state.stage_ends_at)} "
+            "или пока не разберут места этапа."
+        )
+    lines += [
+        "",
+        "Что входит: все уведомления на полной скорости, без продлений и без срока.",
+        "Каждому — номер места.",
+        "",
+        "Нажмите «Оплатить» - место держим за вами, пока идёт оплата.",
+    ]
+    return "\n".join(lines)
+
+
+def lifetime_confirm_text(draft, minutes: int) -> str:
+    return (
+        f"♾ Место «Основателя» за <b>${_fmt_int(int(draft.price_usd))}</b> "
+        f"({_fmt_int(int(draft.price_kgs))} сом) забронировано на {minutes} мин.\n"
+        "Номер места присвоим сразу после оплаты."
+    )
+
+
+def lifetime_unavailable_text(reason: str, state=None, seat_no: int | None = None) -> str:
+    if reason == "already_has":
+        return f"♾ У вас уже есть пожизненный доступ - место №{seat_no}."
+    if reason == "not_started" and state is not None and state.starts_at is not None:
+        return f"♾ Продажа мест «Основателя» начнётся {_local_dt(state.starts_at)}."
+    if reason == "sold_out":
+        return (
+            "♾ Все места «Основателя» сейчас разобраны или в процессе оплаты. "
+            "Если кто-то не оплатит, место освободится в течение часа."
+        )
+    return "♾ Продажа мест «Основателя» сейчас закрыта."
+
+
+def lifetime_paid_text(seat_no: int | None, group_link: str | None) -> str:
+    """Сообщение после оплаты места (шлёт webhook)."""
+    number = f" №{seat_no}" if seat_no is not None else ""
+    text = (
+        f"✅ Оплата получена. Вы - Основатель{number}!\n"
+        "Пожизненный доступ открыт, все уведомления на полной скорости."
+    )
+    if group_link:
+        text += (
+            f"\n\nЗакрытая группа основателей: {group_link}\n"
+            "Подайте заявку - бот одобрит её автоматически."
+        )
+    return text + "\nНастроить уведомления - /add_filter"
+
+
+def lifetime_status_text(seat_no: int) -> str:
+    return f"♾ Пожизненный доступ «Основатель», место №{seat_no}. Полная скорость, без срока."
 
 
 def card_title(p: PendingNotification) -> str:
@@ -843,6 +982,10 @@ def format_notification(p: PendingNotification) -> str:
     неизвестном пробеге — все пробеги, и это сказано прямо.
     """
     lines = [f"<b>{html.escape(card_heading(p))}</b>"]
+    # Повтор «цена снижена» (задача 51): новость — в первой строке, она видна
+    # в push-превью; название машины сразу под ней.
+    if p.previous_price_usd is not None and p.price_usd is not None:
+        lines.insert(0, f"<b>{drop_line(p.previous_price_usd, p.price_usd)}</b>")
 
     if p.price_usd is not None:
         price_line = f"💰 ${_fmt_int(round(p.price_usd))}"
@@ -908,8 +1051,13 @@ def format_notification_legacy(p: PendingNotification) -> str:
     if is_foreign(p.city):
         foreign_note = "🌍 <b>Внимание: авто находится за рубежом</b>\n"
 
+    heading = (
+        drop_line(p.previous_price_usd, p.price_usd)
+        if p.previous_price_usd is not None and p.price_usd is not None
+        else "🚗 Новое объявление по вашему фильтру"
+    )
     return (
-        "🚗 Новое объявление по вашему фильтру\n\n"
+        f"{heading}\n\n"
         f"<b>{title}</b>\n"
         f"Год: {year} · Пробег: {mileage}\n"
         f"Цена: <b>{price}</b>{below}\n"
@@ -950,7 +1098,10 @@ def _plural(count: int, one: str, few: str, many: str) -> str:
 def _digest_item(index: int, note: PendingNotification) -> str:
     details = []
     if note.price_usd is not None:
-        details.append(f"💰 ${_fmt_int(round(note.price_usd))}")
+        price = f"💰 ${_fmt_int(round(note.price_usd))}"
+        if note.previous_price_usd is not None:
+            price = f"💸 было ${_fmt_int(round(note.previous_price_usd))} → ${_fmt_int(round(note.price_usd))}"
+        details.append(price)
     percent = round(note.below_market_percent) if note.below_market_percent is not None else 0
     if percent > 0:
         details.append(f"на {percent}% ниже рынка")
@@ -1027,6 +1178,19 @@ def format_digest_legacy(brand_name: str, notes: list[PendingNotification]) -> s
     return "\n".join(lines)
 
 
+def price_range_label(price_min_usd: float | None, price_max_usd: float | None) -> str | None:
+    """«$5 000-15 000» / «от $5 000» / «до $15 000»; None — цена любая."""
+    low = f"{_fmt_int(round(price_min_usd))}" if price_min_usd is not None else None
+    high = f"{_fmt_int(round(price_max_usd))}" if price_max_usd is not None else None
+    if low and high:
+        return f"${low}-{high}"
+    if low:
+        return f"от ${low}"
+    if high:
+        return f"до ${high}"
+    return None
+
+
 def format_filter_line(
     *,
     brand_name: str | None,
@@ -1042,9 +1206,19 @@ def format_filter_line(
     brand_group: str | None = None,
     max_age_years: int | None = None,
     fuel_groups: str | None = None,
+    brand_names: tuple[str, ...] | list[str] = (),
+    price_min_usd: float | None = None,
+    below_market_min_usd: int | None = None,
+    models_by_brand: Sequence[tuple[str, Sequence[str]]] = (),
 ) -> str:
-    if brand_name is not None:
+    # Выбраны модели (задача 102): «Toyota Camry / Corolla, Lexus». Одна марка и
+    # одна модель дают ровно прежнее «Toyota Camry».
+    if any(models for _, models in models_by_brand):
+        parts = [models_label((brand, list(models)) for brand, models in models_by_brand)]
+    elif brand_name is not None:
         parts = [f"{brand_name} {model_name}" if model_name else f"{brand_name} (все модели)"]
+    elif len(brand_names) >= 2:
+        parts = [brands_label(brand_names)]
     elif brand_group_label(brand_group):
         parts = [brand_group_label(brand_group)]
     else:
@@ -1057,13 +1231,15 @@ def format_filter_line(
         parts.append(fuel_groups_label(fuel_groups).lower())
     if mileage_max_km is not None:
         parts.append(f"до {_fmt_int(mileage_max_km)} км")
-    if price_max_usd is not None:
-        parts.append(f"до ${_fmt_int(round(price_max_usd))}")
+    if price_line := price_range_label(price_min_usd, price_max_usd):
+        parts.append(price_line)
     if below_market_only:
         if below_market_percent is not None:
             parts.append(f"ниже рынка на {below_market_percent}%+")
         else:
             parts.append("только ниже рынка")
+        if below_market_min_usd:
+            parts.append(f"выгода от ${_fmt_int(below_market_min_usd)}")
     if region is not None and region in REGION_LABELS:
         parts.append(f"регион: {REGION_LABELS[region]}")
     elif skip_foreign:

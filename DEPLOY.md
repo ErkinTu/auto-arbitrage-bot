@@ -243,8 +243,37 @@ rsync -avn -e "ssh -i $KEY" --exclude '.env' --exclude '.venv' --exclude '.git' 
   переменную — синхронизируй её и в локальный `.env.example`, но НЕ заливай
   локальный `.env` на прод.
 - База при `up -d --build` **не трогается** (данные в volume `postgres_data`).
+- **Правка `.env` пересоздаёт и Postgres** (`env_file: .env` есть и у него):
+  следующий `docker compose up -d …` перезапустит базу, и цикл бота, идущий в
+  этот момент, упадёт (`AdminShutdown` / `PendingRollbackError`), следующий
+  пройдёт сам. Поймано на выкате 09.11.2026. Чтобы не трогать базу — `docker
+  compose up -d --no-deps --build api` (или `bot`/`worker`), и выкатывать между
+  циклами бота.
 - На будущее чище — приватный git-репозиторий и `git pull` на сервере вместо
   rsync (тогда `.env` держат отдельно, а не заливают из локали).
+
+### Разовые бэкфиллы после выката разметки mashina (привод, растаможка — задача 86)
+
+Колонок не добавляется, `migrate` ничего не делает. Разметка привода и
+растаможки сама догоняет старые объявления только ночным проходом worker-а
+(вслед за топливом, `[FULL_SCAN_HOUR, BOT_ACTIVE_START_HOUR)`); чтобы не ждать
+ночи — один раз после `up -d --build`, **синхронно, с `</dev/null`, не фоном
+поверх ssh** (коммит после каждой страницы, обрыв не страшен, но и не нужен):
+
+```bash
+docker compose exec -T worker uv run python -m app.cli drive-backfill </dev/null    # ~550 запросов, ~20 мин
+docker compose exec -T worker uv run python -m app.cli customs-backfill </dev/null  # ~370 запросов, ~10–15 мин
+docker compose exec -T worker uv run python -m app.cli rebuild-stats </dev/null     # когорты daily_market_stats по растаможке
+```
+
+Ожидаемо (замер 01.12.2026): привод — ~100 % активных mashina, растаможка —
+~67 % (`cleared` ≈ 53 %, `not_cleared` ≈ 14 %, остальное `unknown` — продавец не
+заполнил). Проверка:
+`SELECT customs_status, count(*) FROM listings l JOIN sources s ON s.id=l.source_id
+WHERE s.name='mashina.kg' AND l.is_active GROUP BY 1;`
+Выключатели (в серверном `.env`): `MASHINA_DRIVE_FRESH_PAGES=0` /
+`MASHINA_CUSTOMS_FRESH_PAGES=0` (бот), `MASHINA_DRIVE_FULL_ENABLED=false` /
+`MASHINA_CUSTOMS_FULL_ENABLED=false` (ночь).
 
 ### Миграции при `up -d --build`: сервис `migrate` (с 10.2026)
 
@@ -345,6 +374,34 @@ docker compose logs --tail 50 bot                  # поллер жив, Telegr
 таблицы старому коду не мешают.
 
 ---
+
+## Сайт без бота (выкат 12.11.2026)
+
+Сайт (`web`, профиль `site`) и его API можно обновлять, не трогая бота:
+
+```bash
+# локально: код бэкенда (как выше) + исходники сайта в ./site
+rsync -rc -R -e "ssh -i $KEY" --exclude node_modules --exclude .nuxt --exclude .output \
+  ./package.json ./pnpm-lock.yaml ./pnpm-workspace.yaml ./apps/web ./packages/ui \
+  "$SRV:/home/ubuntu/car-analytics/site/"          # из ../analytics-front
+# на сервере
+docker compose --profile site --profile payments build migrate api worker web
+docker compose --profile site --profile payments up -d --no-deps migrate && docker wait car_analytics_migrate
+docker compose --profile site --profile payments up -d --no-deps api worker web
+```
+
+Грабли:
+
+- **Caddyfile смонтирован файлом** — rsync кладёт новый файл (новый inode), а контейнер
+  видит старый; `caddy reload` перечитывает старый. Новый Caddyfile подхватывает только
+  перезапуск: `docker compose --profile payments restart caddy` (секунды простоя платежей
+  и панели; Finik повторит webhook). На 12.11.2026 на сервере новый Caddyfile (`/api/v1/me/*`),
+  в контейнере — старый: до включения входа на сайт это ни на что не влияет.
+- **Код бота на диске новее работающего бота**: после такого выката любой `docker compose
+  up -d --build` без списка сервисов пересоберёт и бота. Бот выкатывать — осознанно.
+- **Вход на сайт (`SITE_URL`) включать только после выката бота** из той же ветки: прод-бот
+  12.11.2026 не знает `user_filters.brand_ids` и фильтр из нескольких марок, созданный на
+  сайте, понял бы как «все марки».
 
 ## Бэкапы и cron на сервере
 

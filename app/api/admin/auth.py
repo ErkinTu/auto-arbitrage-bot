@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.api.admin.deps import current_admin
 from app.core.config import get_settings
+from app.core.ratelimit import client_ip
 from app.db.session import get_session
 from app.schemas import AdminLoginRequest, AdminMe
 from app.services.admin_auth import (
@@ -26,7 +27,7 @@ router = APIRouter(prefix="/api/v1/admin/auth", tags=["admin"])
 
 
 def _client_key(request: Request) -> str:
-    return request.client.host if request.client else "unknown"
+    return client_ip(request.scope)
 
 
 @router.post("/exchange", response_model=AdminMe)

@@ -435,3 +435,11 @@ def test_interactive_send_is_not_retried_on_429(monkeypatch) -> None:
         notifier.send_notifications(bot, _showcase_page(1), interactive=True)
     )
     assert sent == 0 and bot.calls == 1 and 30 not in slept
+
+
+@pytest.fixture(autouse=True)
+def _cards_were_shown(monkeypatch):
+    """Кнопки карточек работают только для показанного человеку (03.12.2026,
+    `handlers._button_listing`); здесь проверяется не это — считаем показанным.
+    Сама проверка — tests/test_listing_tokens_bot.py."""
+    monkeypatch.setattr(botdb, "was_sent_to", lambda telegram_id, listing_id: True)

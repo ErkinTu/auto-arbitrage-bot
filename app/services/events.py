@@ -27,6 +27,10 @@ EVENT_PAUSED = "paused"  # /pause — кто и надолго ли уходит
 EVENT_RESUMED = "resumed"  # /play (payload: сколько часов был на паузе)
 EVENT_PAUSE_REMINDER = "pause_reminder"  # ежедневное «вы на паузе»
 EVENT_MENU_OPEN = "menu_open"  # /menu и «⚙️ Меню»: пользуются ли меню вообще
+EVENT_START_LINK = "start_link"  # /start по ссылке с меткой источника (services/start_source.py)
+EVENT_SITE_LOGIN = "site_login"  # вход на сайт (payload: method = link | button | email | email_link, client)
+EVENT_ACCOUNT_LINKED = "account_linked"  # привязан способ входа (payload: kind, merged_user_id)
+EVENT_ACCOUNT_UNLINKED = "account_unlinked"  # отвязан способ входа (payload: kind)
 
 # Порядок = порядок воронки в отчёте.
 FUNNEL_EVENTS = (

@@ -33,11 +33,15 @@ from app.bot.db import mark_user_blocked, refresh_showcase, tag_digest_rows
 from app.bot.digest import batch_id_for
 from app.bot.executors import run_background
 from app.bot.matching import PendingNotification, match_new_listings
+from app.bot.price_drop import DropRule
 from app.bot.notifier import BotLike, send_notifications
 from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.services.lookup import ensure_brand_targets, get_or_create_source
+from app.services.customs_labeling import label_mashina_customs
+from app.services.drive_labeling import label_mashina_drive
 from app.services.fuel_labeling import label_mashina_fuel
+from app.services.source_dates import refresh_mashina_ups
 from app.services.schedule import local_now, seconds_until_window, window_end_utc
 from app.services.sources import LALAFO, MASHINA, SOURCE_NAMES, build_parser, source_base_url
 from app.services.sync import run_sync, utcnow
@@ -103,8 +107,75 @@ def sync_source(source_name: str) -> None:
                     )
             if source_name == MASHINA and settings.mashina_fuel_fresh_pages > 0:
                 _label_fresh_mashina_fuel(session, parser, source.id, settings.mashina_fuel_fresh_pages)
+            if source_name == MASHINA and settings.mashina_ups_fresh_pages > 0:
+                _refresh_mashina_ups(session, parser, source.id, _ups_pages(settings))
         finally:
             parser.close()
+
+
+def label_fresh_mashina_extras() -> None:
+    """Привод и растаможка новых объявлений mashina (3 + 2 запроса) — ПОСЛЕ волн
+    рассылки цикла, а не в обходе, как топливо.
+
+    Бот по ним не фильтрует (они нужны только сайту: фильтры «Привод» и
+    «Растаможка»), поэтому задерживать ими волну mashina незачем: это ~12–20 с
+    в штатном режиме и до минут при ретраях деградирующего API (ревью задачи
+    86, 01.12.2026). Своя сессия и свой клиент: зовётся из `run_background`.
+    """
+    settings = get_settings()
+    drive_pages = settings.mashina_drive_fresh_pages
+    customs_pages = settings.mashina_customs_fresh_pages
+    if drive_pages <= 0 and customs_pages <= 0:
+        return
+    with SessionLocal() as session:
+        try:
+            source = get_or_create_source(session, MASHINA, source_base_url(MASHINA))
+            session.commit()
+            parser = build_parser(MASHINA, session)
+        except Exception:
+            session.rollback()
+            logger.exception("mashina fresh drive/customs labeling: source is unavailable, skipping")
+            return
+        try:
+            if drive_pages > 0:
+                _label_fresh_mashina_drive(session, parser, source.id, drive_pages)
+            if customs_pages > 0:
+                _label_fresh_mashina_customs(session, parser, source.id, customs_pages)
+        finally:
+            parser.close()
+
+
+def _mashina_synced_this_cycle(inflight: dict[str, asyncio.Task]) -> bool:
+    """Обход mashina доехал без ошибки: размечать есть что, источник отвечает.
+    Застрявший обход (ещё идёт) — не добиваем источник лишними запросами."""
+    task = inflight.get(MASHINA)
+    return task is not None and task.done() and not task.cancelled() and task.exception() is None
+
+
+def _label_fresh_mashina_drive(session, parser, source_id: int, pages: int) -> None:
+    """Привод новых объявлений mashina (3 запроса), после волн цикла."""
+    try:
+        report = label_mashina_drive(session, parser, source_id, max_pages=pages)
+        logger.info(
+            "mashina drive labeling (fresh): requests=%s seen=%s updated=%s failed=%s rejected=%s",
+            report.requests, report.seen, report.updated, report.failed, report.rejected,
+        )
+    except Exception:
+        session.rollback()
+        logger.exception("mashina drive labeling (fresh) failed")
+
+
+def _label_fresh_mashina_customs(session, parser, source_id: int, pages: int) -> None:
+    """Растаможка новых объявлений mashina (2 запроса), после волн цикла."""
+    try:
+        report = label_mashina_customs(session, parser, source_id, max_pages=pages)
+        logger.info(
+            "mashina customs labeling (fresh): requests=%s seen=%s updated=%s failed=%s rejected=%s",
+            report.requests, report.seen, report.updated, report.failed, report.rejected,
+        )
+    except Exception:
+        session.rollback()
+        logger.exception("mashina customs labeling (fresh) failed")
 
 
 def _label_fresh_mashina_fuel(session, parser, source_id: int, pages: int) -> None:
@@ -114,15 +185,53 @@ def _label_fresh_mashina_fuel(session, parser, source_id: int, pages: int) -> No
     try:
         report = label_mashina_fuel(session, parser, source_id, max_pages=pages)
         logger.info(
-            "mashina fuel labeling (fresh): requests=%s seen=%s updated=%s failed=%s",
+            "mashina fuel labeling (fresh): requests=%s seen=%s updated=%s failed=%s rejected=%s",
             report.requests,
             report.seen,
+            report.updated,
+            report.failed,
+            report.rejected,
+        )
+    except Exception:
+        session.rollback()
+        logger.exception("mashina fuel labeling (fresh) failed")
+
+
+# Когда последний раз «ups» прошёл без ошибки (time.monotonic); None — с запуска
+# процесса ещё ни разу. Пишет только поток mashina, он у источника один.
+_ups_last_ok: float | None = None
+
+
+def _ups_pages(settings, now: float | None = None) -> int:
+    """Сколько страниц «ups» брать в этом цикле: после старта бота, ночной паузы
+    или неудачной досверки (перерыв дольше двух циклов) — догоняющий объём
+    `mashina_ups_catchup_pages`, иначе обычный `mashina_ups_fresh_pages`."""
+    now = time.monotonic() if now is None else now
+    gap = 2 * settings.bot_fresh_interval_minutes * 60
+    if _ups_last_ok is None or now - _ups_last_ok > gap:
+        return max(settings.mashina_ups_fresh_pages, settings.mashina_ups_catchup_pages)
+    return settings.mashina_ups_fresh_pages
+
+
+def _refresh_mashina_ups(session, parser, source_id: int, pages: int) -> None:
+    """Дата «Обновлено» поднятым старым объявлениям mashina (services/source_dates.py).
+    Пушей не касается; ошибка — не повод ронять обход."""
+    global _ups_last_ok
+    try:
+        report = refresh_mashina_ups(session, parser, source_id, pages=pages)
+        if not report.failed:
+            _ups_last_ok = time.monotonic()
+        logger.info(
+            "mashina ups (fresh): requests=%s seen=%s known=%s updated=%s failed=%s",
+            report.requests,
+            report.seen,
+            report.known,
             report.updated,
             report.failed,
         )
     except Exception:
         session.rollback()
-        logger.exception("mashina fuel labeling (fresh) failed")
+        logger.exception("mashina ups (fresh) failed")
 
 
 def collect_matches(cycle_counts: dict[int, int] | None = None) -> list[PendingNotification]:
@@ -156,9 +265,10 @@ def collect_matches(cycle_counts: dict[int, int] | None = None) -> list[PendingN
             max_per_user_delayed=settings.bot_max_notifications_per_user_per_cycle_delayed,
             delayed_lag_minutes=settings.delayed_tier_lag_minutes,
             flush_deadline=flush_deadline,
-            require_complete=settings.bot_require_complete_listings,
+            require_photo=settings.bot_push_require_photo,
             max_below_percent=settings.bot_max_below_market_percent,
             cycle_counts=cycle_counts,
+            price_drop=DropRule.from_settings(settings) if settings.bot_price_drop_enabled else None,
         )
 
 
@@ -370,6 +480,12 @@ async def polling_loop(bot: BotLike) -> None:
             await run_background(refresh_showcase)
         except Exception:
             logger.exception("showcase warm-up failed")
+        if _mashina_synced_this_cycle(inflight):
+            try:
+                # После волн: бот привод/растаможку не использует (см. функцию).
+                await run_background(label_fresh_mashina_extras)
+            except Exception:
+                logger.exception("mashina fresh drive/customs labeling failed")
 
         # Пауза — ОСТАТОК интервала, а не полный интервал: иначе период равен
         # `interval + длительность цикла`, и «каждые 10 минут» на деле выходили

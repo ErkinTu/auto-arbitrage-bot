@@ -60,7 +60,10 @@ def start_trial(
     now = now or _utcnow()
     user.trial_started_at = now
     user.trial_expires_at = now + timedelta(days=days)
-    user.is_active = True
+    # «Чат жив» — только у аккаунта с Telegram: аккаунт по почте (задача 87) боту
+    # и worker не виден, пока не подключит Telegram.
+    if user.telegram_id is not None:
+        user.is_active = True
     # Член группы остаётся суперюзером: его доступ шире и от триала не зависит.
     # Платный подписчик тоже не понижается — статус пересчитает resolve_access.
     if user.access_status not in ("member", "subscriber"):
@@ -81,6 +84,7 @@ def paywall_candidates(session: Session, now: datetime | None = None) -> list[Bo
         session.scalars(
             select(BotUser).where(
                 BotUser.trial_expires_at.is_not(None),
+                BotUser.telegram_id.is_not(None),  # аккаунт по почте: бот ему не пишет
                 BotUser.trial_expires_at <= now,
                 BotUser.trial_expired_notified_at.is_(None),
                 # Оплатил (или получил бонусные дни) — пейвол неуместен.

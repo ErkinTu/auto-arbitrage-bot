@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
+import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
@@ -431,3 +432,11 @@ def test_photo_file_id_is_reused(monkeypatch) -> None:
     forgetful = Forgetful()
     asyncio.run(send_notifications(forgetful, [note], rich_cards=3))
     assert forgetful.photos == ["https://img/same.webp"]
+
+
+@pytest.fixture(autouse=True)
+def _cards_were_shown(monkeypatch):
+    """Кнопки карточек работают только для показанного человеку (03.12.2026,
+    `handlers._button_listing`); здесь проверяется не это — считаем показанным.
+    Сама проверка — tests/test_listing_tokens_bot.py."""
+    monkeypatch.setattr(botdb, "was_sent_to", lambda telegram_id, listing_id: True)

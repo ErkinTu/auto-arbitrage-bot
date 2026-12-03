@@ -3,7 +3,16 @@ from __future__ import annotations
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
+from app.services.same_car import one_per_car
 from app.models import Brand, CarModel, Listing
+
+
+def _eligible(L=Listing) -> list:
+    return [L.is_active.is_(True), L.analytics_eligible.is_(True)]
+
+
+# Счётчик фильтра — машины, не копии (задача 98): лучшая копия группы среди годных.
+_ONE_PER_CAR = one_per_car(_eligible)
 
 
 def list_brands(session: Session) -> list[dict]:
@@ -11,8 +20,8 @@ def list_brands(session: Session) -> list[dict]:
         select(Brand.id, Brand.name, func.count(Listing.id).label("active_count"))
         .join(Listing, Listing.brand_id == Brand.id)
         .where(
-            Listing.is_active.is_(True),
-            Listing.analytics_eligible.is_(True),
+            *_eligible(),
+            _ONE_PER_CAR,
         )
         .group_by(Brand.id, Brand.name)
         .having(func.count(Listing.id) > 0)
@@ -30,8 +39,8 @@ def list_models(session: Session, brand_id: int) -> list[dict]:
         .join(Listing, Listing.car_model_id == CarModel.id)
         .where(
             CarModel.brand_id == brand_id,
-            Listing.is_active.is_(True),
-            Listing.analytics_eligible.is_(True),
+            *_eligible(),
+            _ONE_PER_CAR,
         )
         .group_by(CarModel.id, CarModel.name)
         .having(func.count(Listing.id) > 0)

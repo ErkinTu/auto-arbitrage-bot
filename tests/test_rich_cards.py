@@ -11,6 +11,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
+import pytest
 from aiogram.methods import SendPhoto
 from aiogram.types import Message
 from sqlalchemy import create_engine, select
@@ -365,7 +366,7 @@ def test_market_basis_volume_counts_both_bases() -> None:
     assert by_label["порог 20%: только при этой базе"].avg_per_day == 1
 
 
-def test_showcase_card_carries_photo_model_and_samples() -> None:
+def test_showcase_card_carries_photo_model_and_samples(lenient_best) -> None:
     session = _bot_session()
     _stat(session, avg="12500", samples=31)
     _listing(session, current_price_usd=Decimal("10000"))
@@ -663,3 +664,33 @@ def test_access_button_shows_status_then_plans(monkeypatch) -> None:
     texts = [text for text, _ in message.answers]
     assert texts[0].startswith("❌ Подписка неактивна")
     assert message.answers[-1][1] is not None  # кнопки тарифов
+
+
+def test_start_with_site_login_link_asks_for_code_without_onboarding(monkeypatch) -> None:
+    """`/start login_<nonce>` (кнопка «Войти через Telegram» на сайте): только выбор кода."""
+    from types import SimpleNamespace
+
+    from app.bot import handlers
+    from app.bot.keyboards import SiteLoginCB
+    from app.services.site_tg_login import BotPrompt
+
+    prompt = BotPrompt(request_id=7, device="Chrome · Android", created_at=datetime.now(timezone.utc), options=["12", "47", "83"])
+    seen = {}
+    monkeypatch.setattr(handlers.db, "handle_start", lambda *args, **kwargs: _start_info())
+    monkeypatch.setattr(handlers.db, "claim_site_login", lambda nonce, tg: seen.setdefault("nonce", nonce) and prompt)
+    message = _HandlerMessage()
+    asyncio.run(handlers.cmd_start(message, SimpleNamespace(args="login_AbC123")))
+    assert seen["nonce"] == "AbC123"
+    assert message.bot.photos == [] and len(message.answers) == 1
+    text, markup = message.answers[0]
+    assert "Chrome · Android" in text
+    buttons = [b.callback_data for row in markup.inline_keyboard for b in row]
+    assert [SiteLoginCB.unpack(b).choice for b in buttons] == ["12", "47", "83", "no"]
+
+
+@pytest.fixture(autouse=True)
+def _cards_were_shown(monkeypatch):
+    """Кнопки карточек работают только для показанного человеку (03.12.2026,
+    `handlers._button_listing`); здесь проверяется не это — считаем показанным.
+    Сама проверка — tests/test_listing_tokens_bot.py."""
+    monkeypatch.setattr(botdb, "was_sent_to", lambda telegram_id, listing_id: True)

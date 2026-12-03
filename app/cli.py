@@ -3,12 +3,12 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.core.config import get_settings
 from app.core.logging_setup import setup_logging
 from app.db.session import SessionLocal, init_db
-from app.models import Brand, NormalizationIssue, Source, SyncTarget
+from app.models import Brand, Listing, NormalizationIssue, Source, SyncTarget
 from app.services.catalog_service import (
     add_generation_alias,
     add_model_alias,
@@ -323,6 +323,147 @@ def command_grant_subscription(args: argparse.Namespace) -> None:
         )
 
 
+def command_lifetime_status(_: argparse.Namespace) -> None:
+    """Продажа мест «Основатель»: продано, в резерве, этап и цена (только чтение)."""
+    from app.services.lifetime import sale_state
+
+    with SessionLocal() as session:
+        state = sale_state(session)
+    print(
+        f"status={state.status} sold={state.sold} reserved={state.reserved} "
+        f"left={state.left}/{state.total} stage={state.stage.no} "
+        f"price=${state.stage.price_usd} = {state.price_kgs} KGS (rate {state.fx_rate})"
+    )
+
+
+def command_lifetime_grant(args: argparse.Namespace) -> None:
+    """Выдаёт место вручную: потерянный webhook (--order-id) или продажа мимо Finik.
+
+    С `--order-id` — тот же путь, что у webhook (платёж → paid, номер места по
+    очереди). Без него — ручное место с ценой `--price-usd` (0 = подарок).
+    """
+    from decimal import Decimal
+
+    from sqlalchemy import select
+
+    from app.models import BotUser, Payment
+    from app.services.lifetime import LIFETIME_PLAN_CODE, active_seat, grant_manual_seat
+    from app.services.subscription import apply_paid_payment
+
+    with SessionLocal() as session:
+        user = session.scalar(select(BotUser).where(BotUser.telegram_id == args.telegram_id))
+        if user is None:
+            print(f"Bot user with telegram_id={args.telegram_id} not found.")
+            return
+        if args.order_id:
+            payment = session.scalar(select(Payment).where(Payment.order_id == args.order_id))
+            if payment is None or payment.user_id != user.id:
+                print("Payment not found for this user.")
+                return
+            if payment.plan_code != LIFETIME_PLAN_CODE or payment.status == "paid":
+                print(f"Payment is {payment.plan_code}/{payment.status} - nothing to do.")
+                return
+            apply_paid_payment(
+                session, payment, provider_txn_id=None, raw_callback={"manual": args.note or True}
+            )
+            seat = active_seat(session, user.id)
+        else:
+            seat = grant_manual_seat(
+                session,
+                user,
+                price_usd=Decimal(str(args.price_usd)),
+                note=args.note or None,
+                now=utcnow(),
+            )
+        session.commit()
+        print(f"telegram_id={args.telegram_id}: lifetime seat #{seat.seat_no if seat else '?'}")
+
+
+def command_lifetime_revoke(args: argparse.Namespace) -> None:
+    """Снимает место (возврат денег, нарушение правил); номер не освобождается."""
+    from sqlalchemy import select
+
+    from app.models import BotUser
+    from app.services.lifetime import revoke_seat
+    from app.services.telegram import remove_chat_member
+
+    with SessionLocal() as session:
+        user = session.scalar(select(BotUser).where(BotUser.telegram_id == args.telegram_id))
+        if user is None:
+            print(f"Bot user with telegram_id={args.telegram_id} not found.")
+            return
+        seat = revoke_seat(session, user, reason=args.reason, now=utcnow())
+        if seat is None:
+            print("No active lifetime seat.")
+            return
+        session.commit()
+        print(
+            f"telegram_id={args.telegram_id}: seat #{seat.seat_no} revoked, "
+            f"access until {user.subscription_expires_at:%Y-%m-%d %H:%M} UTC"
+        )
+    group_id = get_settings().lifetime_group_chat_id.strip()
+    if group_id:
+        ok = remove_chat_member(group_id, args.telegram_id)
+        print(f"removed from founders group: {ok}")
+
+
+def command_dev_login(args: argparse.Namespace) -> None:
+    """Ссылки входа на сайт за тестовых пользователей — для локальной проверки ролей.
+
+    Заводит (или переиспользует) трёх пользователей с несуществующими
+    telegram_id 9_000_000_001..003 — по одному на роль: без подписки,
+    подписчик (подписка на 30 дней), админ — и печатает одноразовые ссылки.
+    Гость — просто открыть сайт без входа.
+
+    Только для локального стенда: SITE_URL обязан указывать на localhost.
+    На проде такие пользователи (особенно с is_superuser) недопустимы — без
+    `--i-know-this-is-not-prod` команда откажет.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import select
+
+    from app.core.config import get_settings
+    from app.db.session import SessionLocal
+    from app.models import BotUser
+    from app.services.site_auth import issue_login_token
+
+    settings = get_settings()
+    local = settings.site_url.startswith(("http://localhost", "http://127.0.0.1"))
+    if not settings.site_url:
+        raise SystemExit("SITE_URL пуст — задайте SITE_URL=http://localhost:3000 в .env")
+    if not local and not args.i_know_this_is_not_prod:
+        raise SystemExit(f"SITE_URL={settings.site_url} — не localhost. Это похоже на прод: отказ.")
+
+    now = datetime.now(timezone.utc)
+    roles = {
+        "user": dict(telegram_id=9_000_000_001, first_name="Тест · без подписки", username="dev_user"),
+        "subscriber": dict(telegram_id=9_000_000_002, first_name="Тест · подписчик", username="dev_subscriber"),
+        "admin": dict(telegram_id=9_000_000_003, first_name="Тест · админ", username="dev_admin"),
+    }
+    with SessionLocal() as session:
+        print("Гость: просто откройте", settings.site_url)
+        for role, fields in roles.items():
+            if args.role and args.role != role:
+                continue
+            user = session.scalar(select(BotUser).where(BotUser.telegram_id == fields["telegram_id"]))
+            if user is None:
+                user = BotUser(**fields)
+                session.add(user)
+            # Состояние роли выставляем каждый раз — тестовый юзер мог «протухнуть».
+            user.access_status = "subscriber" if role == "subscriber" else "revoked"
+            user.subscription_expires_at = now + timedelta(days=30) if role == "subscriber" else None
+            user.trial_expires_at = None
+            user.is_superuser = role == "admin"
+            user.last_access_check_at = now
+            # Тестовые юзеры не должны получать рассылки бота.
+            user.is_active = False
+            session.commit()
+            token = issue_login_token(session, user.telegram_id)
+            print(f"{role:>10}: {settings.site_login_url(token)}")
+    print(f"Ссылки живут {settings.site_login_token_ttl_minutes} мин и открываются один раз.")
+
+
 def command_funnel(args: argparse.Namespace) -> None:
     """Воронка: старты → триалы → пейвол → платежи → оплаты.
 
@@ -410,6 +551,103 @@ def command_lalafo_maintenance(_: argparse.Namespace) -> None:
     run_lalafo_maintenance()
 
 
+def command_phone_hash_backfill(args: argparse.Namespace) -> None:
+    """Признак номера (`seller_phone_hash`) объявлениям, у которых номер уже есть
+    (план 18.11.2026, № 7) — один раз после выката и после задания ключа.
+    Новые получают признак сами при записи номера. Только чтение номера и
+    запись признака; номера не печатаются."""
+    from app.services.phones import phone_hash
+
+    if not get_settings().seller_phone_hash_key:
+        raise SystemExit("SELLER_PHONE_HASH_KEY пуст — признак не считается")
+    done = 0
+    with SessionLocal() as session:
+        while True:
+            rows = session.execute(
+                select(Listing.id, Listing.seller_phone)
+                .where(Listing.seller_phone.is_not(None), Listing.seller_phone_hash.is_(None))
+                .order_by(Listing.id)
+                .limit(args.batch)
+            ).all()
+            if not rows:
+                break
+            for listing_id, phone in rows:
+                session.execute(
+                    update(Listing).where(Listing.id == listing_id).values(seller_phone_hash=phone_hash(phone))
+                )
+            session.commit()
+            done += len(rows)
+    print(f"признак номера проставлен: {done}")
+
+
+def command_photo_hash(args: argparse.Namespace) -> None:
+    """Хэши фото сейчас, не дожидаясь потока worker-а (проверка, догон после простоя)."""
+    from app.services.photo_hashes import hash_pass, make_client
+
+    with SessionLocal() as session, make_client() as client:
+        print(hash_pass(session, client, limit=args.limit))
+
+
+def command_same_car_rebuild(args: argparse.Namespace) -> None:
+    """Пересчитать пары «вероятно, та же машина» сейчас."""
+    from app.services.same_car import rebuild
+
+    with SessionLocal() as session:
+        print(rebuild(session))
+
+
+def command_price_history_cleanup(args: argparse.Namespace) -> None:
+    """Ложные «смены цены» (курс, а не продавец) из истории цен — разбор 16.11.2026.
+    Без `--apply` — только счёт. Запускать синхронно с `</dev/null`."""
+    from app.services.price_history_cleanup import delete_rows, find_false_changes
+
+    with SessionLocal() as session:
+        ids, report = find_false_changes(session)
+        print(
+            f"объявлений {report.listings}, строк истории {report.rows}, "
+            f"ложных «смен цены» {report.false_changes}"
+        )
+        if args.apply and ids:
+            print(f"удалено {delete_rows(session, ids)}")
+        elif ids:
+            print("сухой прогон: ничего не удалено (добавьте --apply)")
+
+
+def _rejected_note(report) -> str:
+    """Предохранитель разметки (`services/list_labeling.py`) отверг проход."""
+    if not getattr(report, "rejected", False):
+        return ""
+    return "\nОТКАЗ: API, похоже, игнорирует фильтр (total ≈ весь парк) — ничего не записано, см. лог"
+
+
+def command_drive_backfill(args: argparse.Namespace) -> None:
+    """Привод старым объявлениям mashina (10.11.2026) — один раз после выката:
+    полная разметка через API (~550 запросов; то же делает worker еженощно).
+    Запускать синхронно с `</dev/null`, не фоном поверх ssh."""
+    from app.worker import run_mashina_drive_labeling
+
+    report = run_mashina_drive_labeling()
+    print(
+        f"mashina: запросов {report.requests}, увидено {report.seen}, "
+        f"размечено {report.updated}, сбои: {report.failed or 'нет'}"
+        + _rejected_note(report)
+    )
+
+
+def command_customs_backfill(args: argparse.Namespace) -> None:
+    """Растаможка старым объявлениям mashina (задача 86) — один раз после выката:
+    полная разметка через API (~370 запросов; то же делает worker еженощно).
+    Запускать синхронно с `</dev/null`, не фоном поверх ssh."""
+    from app.worker import run_mashina_customs_labeling
+
+    report = run_mashina_customs_labeling()
+    print(
+        f"mashina: запросов {report.requests}, увидено {report.seen}, "
+        f"размечено {report.updated}, сбои: {report.failed or 'нет'}"
+        + _rejected_note(report)
+    )
+
+
 def command_fuel_backfill(args: argparse.Namespace) -> None:
     """Группа топлива для старых объявлений (план 01.11.2026, п. Е) — один раз
     после выката. lalafo — из `fuel_type` (секунды), mashina — полная разметка
@@ -430,7 +668,22 @@ def command_fuel_backfill(args: argparse.Namespace) -> None:
         print(
             f"mashina: запросов {report.requests}, увидено {report.seen}, "
             f"размечено {report.updated}, сбои по типам: {report.failed or 'нет'}"
+            + _rejected_note(report)
         )
+
+
+def command_source_updated_backfill(args: argparse.Namespace) -> None:
+    """`listings.source_updated_at` (дата обновления у продавца, задача 99) —
+    один раз после выката. Из `source_created_at`/`source_upped_at` (те же
+    даты, что в raw_payloads, только последние), пачками по id, без запросов
+    к источникам; секунды–минуты. Повтор безопасен."""
+    from app.services.source_dates import backfill_source_updated_at
+
+    with SessionLocal() as session:
+        updated = backfill_source_updated_at(
+            session, batch_size=args.batch_size, only_missing=not args.all
+        )
+    print(f"source_updated_at: обновлено {updated} строк")
 
 
 def command_preset_volume(args: argparse.Namespace) -> None:
@@ -462,6 +715,25 @@ def command_market_basis(args: argparse.Namespace) -> None:
     print(f"{'средняя':>10} {'медиана':>10}  в сутки")
     for row in rows:
         print(f"{row.avg_per_day:>10.1f} {row.median_per_day:>10.1f}  {row.label}")
+
+
+def command_price_drop_volume(args: argparse.Namespace) -> None:
+    """Замер повторов «цена снижена» при разных порогах (задача 51). Только чтение."""
+    from app.bot.campaigns import price_drop_volume
+
+    variants = [(100.0, 3.0), (200.0, 3.0), (200.0, 5.0), (500.0, 5.0)]
+    with SessionLocal() as session:
+        sent_rows, rows = price_drop_volume(session, days=args.days, variants=variants)
+    print(
+        f"Отправок по подешевевшим за {args.days} дн. (без «все авто»): {sent_rows}\n"
+        "Верхняя граница: ночная пауза, доступ и фильтр не проверяются.\n"
+    )
+    print(f"{'всего':>7} {'в сутки':>8} {'людей':>6} {'на чел./сут':>12} {'макс. чел./сут':>15}  пороги")
+    for row in rows:
+        print(
+            f"{row.total:>7} {row.per_day:>8.1f} {row.users:>6} {row.per_user_day:>12.2f}"
+            f" {row.max_user_day:>15}  {row.label}"
+        )
 
 
 def command_broadcast(args: argparse.Namespace) -> None:
@@ -524,6 +796,12 @@ def command_preview_cards(args: argparse.Namespace) -> None:
     if not args.send:
         print(f"\nСухой прогон, {len(notes)} карточк(и). Отправить в чат {args.chat_id}: --send")
         return
+    from app.services import shown_listings
+
+    # Кнопки под карточками работают только для показанного (handlers._button_listing).
+    with SessionLocal() as session:
+        shown_listings.mark_shown(session, args.chat_id, [note.listing_id for note in notes])
+        session.commit()
     sent = asyncio.run(_send_preview_cards(notes, rich_cards=args.count))
     print(f"\nОтправлено сообщений: {sent}")
 
@@ -638,11 +916,47 @@ def parser() -> argparse.ArgumentParser:
     grant.add_argument("--note", default="", help="Free-text reason, printed to the log only")
     grant.set_defaults(func=command_grant_subscription)
 
+    lt_status = sub.add_parser("lifetime-status", help="Founder seats: sold/reserved/stage/price")
+    lt_status.set_defaults(func=command_lifetime_status)
+    lt_grant = sub.add_parser(
+        "lifetime-grant", help="Grant a founder seat (lost webhook via --order-id, or manual sale)"
+    )
+    lt_grant.add_argument("--telegram-id", type=int, required=True)
+    lt_grant.add_argument("--order-id", default="", help="Pending lifetime payment to confirm")
+    lt_grant.add_argument("--price-usd", type=float, default=0, help="Manual sale price, 0 = gift")
+    lt_grant.add_argument("--note", default="")
+    lt_grant.set_defaults(func=command_lifetime_grant)
+    lt_revoke = sub.add_parser("lifetime-revoke", help="Revoke a founder seat (refund, abuse)")
+    lt_revoke.add_argument("--telegram-id", type=int, required=True)
+    lt_revoke.add_argument("--reason", required=True)
+    lt_revoke.set_defaults(func=command_lifetime_revoke)
+
     maintenance = sub.add_parser(
         "lalafo-maintenance",
         help="Run lalafo card validator + stale fallback now (what worker does daily)",
     )
     maintenance.set_defaults(func=command_lalafo_maintenance)
+
+    phone_hash = sub.add_parser(
+        "phone-hash-backfill",
+        help="Fill listings.seller_phone_hash for listings that already have a phone (needs SELLER_PHONE_HASH_KEY)",
+    )
+    phone_hash.add_argument("--batch", type=int, default=2000)
+    phone_hash.set_defaults(func=command_phone_hash_backfill)
+
+    photo_hash = sub.add_parser("photo-hash", help="Hash first photos of active listings now (same-car detection)")
+    photo_hash.add_argument("--limit", type=int, default=200)
+    photo_hash.set_defaults(func=command_photo_hash)
+
+    same_car_cmd = sub.add_parser("same-car-rebuild", help="Recompute 'probably the same car' pairs from photo hashes")
+    same_car_cmd.set_defaults(func=command_same_car_rebuild)
+
+    cleanup = sub.add_parser(
+        "price-history-cleanup",
+        help="Delete false price_changed rows (exchange-rate noise) from listing_price_history; dry run without --apply",
+    )
+    cleanup.add_argument("--apply", action="store_true")
+    cleanup.set_defaults(func=command_price_history_cleanup)
 
     fuel = sub.add_parser(
         "fuel-backfill",
@@ -650,6 +964,27 @@ def parser() -> argparse.ArgumentParser:
     )
     fuel.add_argument("--source", choices=list(SOURCE_NAMES), default=None)
     fuel.set_defaults(func=command_fuel_backfill)
+
+    updated_backfill = sub.add_parser(
+        "source-updated-backfill",
+        help="Fill listings.source_updated_at = max(source_created_at, source_upped_at), batched; idempotent",
+    )
+    updated_backfill.add_argument("--batch-size", type=int, default=5000)
+    updated_backfill.add_argument(
+        "--all", action="store_true", help="also move forward already filled rows (not only NULL)"
+    )
+    updated_backfill.set_defaults(func=command_source_updated_backfill)
+    drive = sub.add_parser(
+        "drive-backfill",
+        help="Fill listings.drive_type for mashina via API drive_type lists",
+    )
+    drive.set_defaults(func=command_drive_backfill)
+
+    customs = sub.add_parser(
+        "customs-backfill",
+        help="Fill listings.customs_status for mashina via API is_customs_cleared lists",
+    )
+    customs.set_defaults(func=command_customs_backfill)
 
     volume = sub.add_parser(
         "preset-volume",
@@ -665,6 +1000,13 @@ def parser() -> argparse.ArgumentParser:
     )
     basis.add_argument("--days", type=int, default=7)
     basis.set_defaults(func=command_market_basis)
+
+    drops = sub.add_parser(
+        "price-drop-volume",
+        help="Price-drop repeat pushes per day at several thresholds (read only)",
+    )
+    drops.add_argument("--days", type=int, default=7)
+    drops.set_defaults(func=command_price_drop_volume)
 
     broadcast = sub.add_parser(
         "broadcast", help="One-off message to a user segment (dry run unless --send)"
@@ -686,6 +1028,13 @@ def parser() -> argparse.ArgumentParser:
     funnel = sub.add_parser("funnel", help="Bot funnel: starts -> trials -> payments -> paid")
     funnel.add_argument("--days", type=int, default=30)
     funnel.set_defaults(func=command_funnel)
+
+    dev_login = sub.add_parser(
+        "dev-login", help="Local only: login links for test users of each site role"
+    )
+    dev_login.add_argument("--role", choices=["user", "subscriber", "admin"])
+    dev_login.add_argument("--i-know-this-is-not-prod", action="store_true")
+    dev_login.set_defaults(func=command_dev_login)
     return main
 
 

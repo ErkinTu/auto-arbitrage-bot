@@ -75,6 +75,9 @@ def _upgrade_postgres_schema() -> None:
         "ALTER TABLE bot_users ADD COLUMN IF NOT EXISTS referral_bonuses_granted INTEGER NOT NULL DEFAULT 0",
         "CREATE UNIQUE INDEX IF NOT EXISTS ix_bot_users_invite_code ON bot_users (invite_code)",
         "CREATE INDEX IF NOT EXISTS ix_bot_users_referrer_id ON bot_users (referrer_id)",
+        # Метка источника первого /start (18.11.2026, services/start_source.py).
+        "ALTER TABLE bot_users ADD COLUMN IF NOT EXISTS start_source VARCHAR(64)",
+        "CREATE INDEX IF NOT EXISTS ix_bot_users_start_source ON bot_users (start_source)",
         # Чёрный список — новая таблица, её создаёт create_all; ALTER не нужен.
         # Админ-панель: is_superuser — колонка на существующей bot_users, поэтому
         # ALTER обязателен. Значения не задаём: DEFAULT FALSE — единственно
@@ -119,14 +122,86 @@ def _upgrade_postgres_schema() -> None:
         # Дайджест: номер пачки у строк, ушедших списком (кнопка «Показать с фото»).
         "ALTER TABLE sent_notifications ADD COLUMN IF NOT EXISTS batch_id INTEGER",
         "CREATE INDEX IF NOT EXISTS ix_sent_notifications_user_batch ON sent_notifications (user_id, batch_id)",
+        # Повтор «цена снижена» (задача 51): цена в последнем пуше этому человеку
+        # и учёт повторов. Старым строкам цену восстанавливает матчер по истории
+        # (`price_drop.price_at_send`), бэкфилл не нужен.
+        "ALTER TABLE sent_notifications ADD COLUMN IF NOT EXISTS price_usd NUMERIC(12, 2)",
+        "ALTER TABLE sent_notifications ADD COLUMN IF NOT EXISTS price_drop_sent_at TIMESTAMP WITH TIME ZONE",
+        "ALTER TABLE sent_notifications ADD COLUMN IF NOT EXISTS price_drop_count INTEGER NOT NULL DEFAULT 0",
         # Фильтр по топливу (план 01.11.2026, п. Е): группа объявления и выбор
         # в фильтре. Nullable; бэкфилл — `cli.py fuel-backfill` (lalafo из
         # fuel_type, mashina — разметкой через API).
         "ALTER TABLE listings ADD COLUMN IF NOT EXISTS fuel_group VARCHAR(16)",
         "ALTER TABLE user_filters ADD COLUMN IF NOT EXISTS fuel_groups VARCHAR(64)",
+        # Описание продавца для сайта (11.11.2026, services/descriptions.py).
+        "ALTER TABLE listings ADD COLUMN IF NOT EXISTS description TEXT",
+        "ALTER TABLE listings ADD COLUMN IF NOT EXISTS description_fetched_at TIMESTAMPTZ",
+        # Видео продавца и живая проверка «не снято ли» (12.11.2026, services/liveness.py).
+        "ALTER TABLE listings ADD COLUMN IF NOT EXISTS video_id VARCHAR(16)",
+        "ALTER TABLE listings ADD COLUMN IF NOT EXISTS verified_at TIMESTAMPTZ",
+        # Цена вне [медиана/K, медиана×K] своей когорты «модель+год» — ставит
+        # пересчёт статистики (stats.py, 18.11.2026); лента сайта такие прячет.
+        "ALTER TABLE listings ADD COLUMN IF NOT EXISTS price_suspect BOOLEAN",
+        # Плавное появление новых в ленте сайта (11.11.2026, sync._schedule_feed_reveal).
+        "ALTER TABLE listings ADD COLUMN IF NOT EXISTS feed_at TIMESTAMPTZ",
+        # Список устройств в профиле сайта (11.11.2026).
+        "ALTER TABLE site_sessions ADD COLUMN IF NOT EXISTS device VARCHAR(80)",
+        # Несколько марок в фильтре бота (10.11.2026, services/filter_brands.py).
+        "ALTER TABLE user_filters ADD COLUMN IF NOT EXISTS brand_ids VARCHAR(255)",
+        # Цена «от» в фильтре пушей (задача 95): nullable, у старых фильтров — без нижней границы.
+        "ALTER TABLE user_filters ADD COLUMN IF NOT EXISTS price_min_usd NUMERIC(14, 2)",
+        # Выгода в $ к «ниже рынка» (задача 95): nullable, у старых фильтров — только процент.
+        "ALTER TABLE user_filters ADD COLUMN IF NOT EXISTS below_market_min_usd INTEGER",
+        # Несколько моделей в фильтре пушей (задача 102): nullable, без бэкфилла —
+        # старая car_model_id читается как список из одной модели (services/filter_models.py).
+        "ALTER TABLE user_filters ADD COLUMN IF NOT EXISTS car_model_ids VARCHAR(255)",
         # Телефон продавца для «WhatsApp» под альбомом (01.11.2026); nullable,
         # без бэкфилла — lalafo заполнит лента, mashina — нажатия.
         "ALTER TABLE listings ADD COLUMN IF NOT EXISTS seller_phone VARCHAR(20)",
+        # Признак номера (HMAC, 18.11.2026, services/phones.py): объявления одного
+        # продавца, в том числе снятые — не стирается.
+        "ALTER TABLE listings ADD COLUMN IF NOT EXISTS seller_phone_hash VARCHAR(64)",
+        "CREATE INDEX IF NOT EXISTS ix_listings_seller_phone_hash ON listings (seller_phone_hash)",
+        # Лента сайта (09.11.2026): «свежие» с курсором по (first_seen_at, id),
+        # только активные — частичный индекс в разы меньше полного.
+        "CREATE INDEX IF NOT EXISTS ix_listing_feed_fresh ON listings (first_seen_at DESC, id DESC) WHERE is_active",
+        # «Отправлял ли бот это объявление» — проверка перехода по числовому id
+        # (задача 97, services/numeric_links.py); уникальный индекс начинается с user_id.
+        "CREATE INDEX IF NOT EXISTS ix_sent_notifications_listing ON sent_notifications (listing_id)",
+        # Дата обновления у продавца (задача 99, 01.12.2026, services/source_dates.py):
+        # nullable, бэкфилл — `cli.py source-updated-backfill` после выката.
+        "ALTER TABLE listings ADD COLUMN IF NOT EXISTS source_updated_at TIMESTAMPTZ",
+        # «Свежие» = по дате обновления у продавца, без неё — по дате получения.
+        # Индекс по тому же выражению, что в `public_feed._fresh_key` (иначе
+        # планировщик его не сопоставит), частичный — как ix_listing_feed_fresh.
+        "CREATE INDEX IF NOT EXISTS ix_listing_feed_updated ON listings "
+        "((COALESCE(source_updated_at, first_seen_at)) DESC, id DESC) WHERE is_active",
+        # Вход по почте (задача 87): аккаунт без Telegram. Только снятие NOT NULL —
+        # правка метаданных без перезаписи таблицы. Таблицы user_identities и
+        # auth_codes новые — их создаёт create_all.
+        "ALTER TABLE bot_users ALTER COLUMN telegram_id DROP NOT NULL",
+        # Единые сессии: web (cookie) / app (Bearer) и способ входа.
+        "ALTER TABLE site_sessions ADD COLUMN IF NOT EXISTS client VARCHAR(8) NOT NULL DEFAULT 'web'",
+        "ALTER TABLE site_sessions ADD COLUMN IF NOT EXISTS method VARCHAR(16)",
+        "ALTER TABLE site_sessions ADD COLUMN IF NOT EXISTS access_hash VARCHAR(64)",
+        "ALTER TABLE site_sessions ADD COLUMN IF NOT EXISTS access_expires_at TIMESTAMPTZ",
+        "ALTER TABLE site_sessions ADD COLUMN IF NOT EXISTS prev_token_hash VARCHAR(64)",
+        "ALTER TABLE site_sessions ADD COLUMN IF NOT EXISTS rotated_at TIMESTAMPTZ",
+        # Семейство refresh-токенов: использовано ли текущее поколение (повтор прошлого
+        # refresh допустим, только пока нет — ответ ротации мог потеряться).
+        "ALTER TABLE site_sessions ADD COLUMN IF NOT EXISTS token_used_at TIMESTAMPTZ",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ix_site_sessions_access_hash ON site_sessions (access_hash)",
+        "CREATE INDEX IF NOT EXISTS ix_site_sessions_prev_token_hash ON site_sessions (prev_token_hash)",
+        "ALTER TABLE site_login_requests ADD COLUMN IF NOT EXISTS link_user_id INTEGER REFERENCES bot_users(id) ON DELETE CASCADE",
+        "ALTER TABLE site_login_requests ADD COLUMN IF NOT EXISTS client VARCHAR(8) NOT NULL DEFAULT 'web'",
+        # Группа «та же машина» (задача 98): nullable, обе колонки пишет пересчёт пар
+        # (services/same_car.py). Отдельного бэкфилла нет: worker делает пересчёт сразу
+        # при старте (до статистики), вручную — `cli.py same-car-rebuild`. До него все
+        # объявления без группы — лента как до задачи 98. Индекс частичный: строк с
+        # группой — единицы процентов, нужен только поиск соседей по группе.
+        "ALTER TABLE listings ADD COLUMN IF NOT EXISTS car_group_id INTEGER",
+        "ALTER TABLE listings ADD COLUMN IF NOT EXISTS car_group_rank SMALLINT",
+        "CREATE INDEX IF NOT EXISTS ix_listings_car_group ON listings (car_group_id, car_group_rank) WHERE car_group_id IS NOT NULL",
     )
     for statement in statements:
         _apply(statement)

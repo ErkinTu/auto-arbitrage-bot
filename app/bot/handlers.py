@@ -12,13 +12,16 @@ from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InputMediaPhoto, Message
+from aiogram.types import CallbackQuery, ChatJoinRequest, InputMediaPhoto, Message
 
-from app.bot import db, photos, throttle
+from app.bot import db, photo_upload, photos, throttle
+from app.services.site_tg_login import parse_nonce as parse_login_nonce
 from app.bot.executors import run_click
 from app.bot import filter_panel as fp
 from app.bot import menu_screens as ms
 from app.bot.keyboards import (
+    SiteLoginCB,
+    site_login_kb,
     FilterAddCB,
     FilterEditCB,
     filter_pick_kb,
@@ -36,6 +39,7 @@ from app.bot.keyboards import (
     ModelCB,
     CUSTOM_PRESET,
     PercentCB,
+    LifetimeCB,
     PlanCB,
     PresetCB,
     RegionCB,
@@ -55,6 +59,7 @@ from app.bot.keyboards import (
     without_best_rows,
     without_digest_rows,
     filters_kb,
+    lifetime_offer_kb,
     pay_kb,
     plans_kb,
     presets_kb,
@@ -62,6 +67,13 @@ from app.bot.keyboards import (
     trial_kb,
 )
 from app.bot.messages import (
+    lifetime_button_label,
+    lifetime_confirm_text,
+    lifetime_offer_text,
+    lifetime_status_text,
+    lifetime_unavailable_text,
+    SITE_LOGIN_RESULT_TEXTS,
+    site_login_prompt_text,
     filter_updated_text,
     photos_contact_text,
     whatsapp_greeting,
@@ -87,6 +99,7 @@ from app.bot.messages import (
     SUBSCRIPTION_SOON_TEXT,
     SUBSCRIPTION_UNAVAILABLE_TEXT,
     admin_login_text,
+    site_login_text,
     block_added_text,
     block_limit_text,
     blocks_text,
@@ -130,6 +143,8 @@ from app.bot.states import FilterPanel
 from app.core.config import get_settings
 from app.services.phones import whatsapp_url
 from app.services.blocklist import MAX_BLOCKS_PER_USER
+from app.services.filter_brands import MAX_FILTER_BRANDS
+from app.services.filter_models import MAX_FILTER_MODELS
 from app.services.filter_presets import base_preset, find_preset
 from app.services.finik import init_payment
 from app.services.plans import find_plan
@@ -154,6 +169,20 @@ async def cmd_start(message: Message, command: CommandObject | None = None) -> N
         first_name=message.from_user.first_name,
         deep_link_payload=command.args if command else None,
     )
+    # Вход на сайт кнопкой «Войти через Telegram» (`login_<nonce>`): человек пришёл
+    # подтвердить вход — только это, без онбординга и витрины.
+    nonce = parse_login_nonce(command.args if command else None)
+    if nonce is not None:
+        await _site_login_prompt(message, nonce)
+        return
+
+    # Кнопка «Купить место» на сайте (`lifetime` или `lifetime_<метка страницы>`): сразу
+    # экран места «Основатель», без онбординга. Метка уже записана в start_source.
+    payload = (command.args or "") if command else ""
+    if payload == LIFETIME_START or payload.startswith(f"{LIFETIME_START}_"):
+        await message.answer(start_text(), reply_markup=main_menu_kb())
+        await _send_lifetime_offer(message, message.from_user.id)
+        return
 
     # Постоянное меню едет с первым же сообщением: reply-клавиатура держится в
     # чате, пока её не заменят, так что повторять её в каждом ответе незачем.
@@ -186,10 +215,50 @@ async def cmd_start(message: Message, command: CommandObject | None = None) -> N
     )
 
 
+async def _site_login_prompt(message: Message, nonce: str) -> None:
+    prompt = await asyncio.to_thread(db.claim_site_login, nonce, message.from_user.id)
+    if isinstance(prompt, str):
+        await message.answer(SITE_LOGIN_RESULT_TEXTS[prompt])
+        return
+    await message.answer(
+        site_login_prompt_text(prompt.device, prompt.created_at, link=prompt.is_link, link_email=prompt.link_email),
+        reply_markup=site_login_kb(prompt.request_id, prompt.options),
+    )
+
+
+@router.callback_query(SiteLoginCB.filter())
+async def cb_site_login(callback: CallbackQuery, callback_data: SiteLoginCB) -> None:
+    """Выбран код с экрана сайта или «Это не я». Кнопки после ответа убираем."""
+    result = await asyncio.to_thread(
+        db.answer_site_login, callback_data.request_id, callback.from_user.id, callback_data.choice
+    )
+    if result == "denied" and callback_data.choice != "no":
+        text = "Код не совпал — отменено. Начните заново на сайте: «Войти через Telegram»."
+    else:
+        text = SITE_LOGIN_RESULT_TEXTS[result]
+    await callback.answer()
+    if callback.message is not None:
+        try:
+            await callback.message.edit_text(text)
+        except TelegramBadRequest:
+            await callback.message.answer(text)
+
+
+async def _remember_shown(chat_id: int, notes: list) -> None:
+    """Запомнить карточки витрины ДО отправки: кнопки под ними (`_button_listing`)
+    работают только для показанного. Сбой учёта не мешает показать витрину —
+    кнопки под ней тогда ответят «кнопка устарела»."""
+    try:
+        await asyncio.to_thread(db.mark_shown, chat_id, [note.listing_id for note in notes])
+    except Exception:
+        logger.exception("failed to remember shown listings for chat %s", chat_id)
+
+
 async def _send_start_showcase(message: Message) -> bool:
     """Первая страница витрины (3 карточки) в /start; False — показать нечего.
 
-    Не пишется в sent_notifications — как и /best: это не рассылка. Первое
+    Не пишется в sent_notifications — как и /best: это не рассылка (показ — в
+    bot_shown_listings, для кнопок карточек). Первое
     место витрины — бывший «демо-лот». Ошибка витрины /start не ломает.
     """
     settings = get_settings()
@@ -205,6 +274,7 @@ async def _send_start_showcase(message: Message) -> bool:
     if not page:
         return False
     await message.answer(START_SHOWCASE_INTRO_TEXT)
+    await _remember_shown(message.chat.id, page)
     await send_notifications(
         message.bot,
         page,
@@ -331,6 +401,11 @@ async def _send_plans(message: Message, info, telegram_id: int | None = None) ->
     """`telegram_id` - когда `message` бота (кнопка меню), а не человека."""
     settings = get_settings()
     telegram_id = telegram_id if telegram_id is not None else message.from_user.id
+    if info is not None and getattr(info, "lifetime_seat_no", None) is not None:
+        # Основателю тарифы не нужны: доступ без срока (и горизонт до 2100 года
+        # всё равно отбил бы покупку месяца).
+        await message.answer(lifetime_status_text(getattr(info, "lifetime_seat_no", None)))
+        return
     if info is not None and info.access_status == "member":
         # Участнику группы платить нечем и незачем — до вайтлиста оплаты не
         # доходим, иначе он получил бы «оплата скоро», хотя доступ у него есть.
@@ -349,7 +424,135 @@ async def _send_plans(message: Message, info, telegram_id: int | None = None) ->
 
     # Первый шаг — сетка тарифов: условия человек узнаёт ДО оплаты, а точные
     # даты — на экране подтверждения (второй шаг, cb_plan_selected).
-    await message.answer(subscribe_menu_text(), reply_markup=plans_kb())
+    lifetime_label = None
+    if settings.lifetime_sale_enabled:  # выключена — даже не считаем места
+        sale = await asyncio.to_thread(db.lifetime_sale_snapshot)
+        lifetime_label = lifetime_button_label(sale) if sale.is_open else None
+    await message.answer(subscribe_menu_text(), reply_markup=plans_kb(lifetime_label))
+
+
+# Deep-link покупки места с сайта: t.me/<бот>?start=lifetime_<метка>.
+LIFETIME_START = "lifetime"
+
+
+async def _send_lifetime_offer(message: Message, telegram_id: int) -> None:
+    """Экран места «Основатель» (условия + кнопка брони) или честное «сейчас нельзя»."""
+    settings = get_settings()
+    info = await asyncio.to_thread(db.get_subscription_info, telegram_id)
+    seat_no = getattr(info, "lifetime_seat_no", None)
+    if seat_no is not None:
+        await message.answer(lifetime_unavailable_text("already_has", seat_no=seat_no))
+        return
+    if not settings.subscription_allowed_for(telegram_id):
+        await message.answer(SUBSCRIPTION_UNAVAILABLE_TEXT)
+        return
+    sale = await asyncio.to_thread(db.lifetime_sale_snapshot)
+    if not sale.is_open:
+        await message.answer(lifetime_unavailable_text(sale.status, sale))
+        return
+    await message.answer(lifetime_offer_text(sale), reply_markup=lifetime_offer_kb())
+
+
+@router.callback_query(LifetimeCB.filter())
+async def cb_lifetime(callback: CallbackQuery, callback_data: LifetimeCB) -> None:
+    """Место «Основателя»: offer — условия без резерва, buy — резерв и ссылка Finik."""
+    settings = get_settings()
+    telegram_id = callback.from_user.id
+    info = await asyncio.to_thread(db.get_subscription_info, telegram_id)
+    if info is not None and getattr(info, "lifetime_seat_no", None) is not None:
+        await callback.answer()
+        await callback.message.answer(
+            lifetime_unavailable_text("already_has", seat_no=getattr(info, "lifetime_seat_no", None))
+        )
+        return
+    if not settings.subscription_allowed_for(telegram_id):
+        await callback.answer()
+        await callback.message.answer(SUBSCRIPTION_UNAVAILABLE_TEXT)
+        return
+
+    if callback_data.action == "offer":
+        await callback.answer()
+        await _send_lifetime_offer(callback.message, telegram_id)
+        return
+
+    with throttle.exclusive(("payment", telegram_id)) as ok:
+        if not ok:
+            await callback.answer(throttle.BUSY_TEXT)
+            return
+        await callback.answer()
+        await _send_lifetime_payment_link(callback)
+
+
+async def _send_lifetime_payment_link(callback: CallbackQuery) -> None:
+    settings = get_settings()
+    telegram_id = callback.from_user.id
+    # Повторное нажатие в пределах резерва — та же ссылка: новый резерв погасил
+    # бы прежний, и в Finik копились бы ссылки на одно и то же место.
+    cached = _payment_links.get((telegram_id, LIFETIME_LINK_KEY))
+    if cached is not None:
+        created, draft, url = cached
+        reuse_seconds = min(settings.bot_payment_reuse_minutes, settings.lifetime_reservation_minutes) * 60
+        if time.monotonic() - created < reuse_seconds:
+            await callback.message.answer(
+                lifetime_confirm_text(draft, settings.lifetime_reservation_minutes),
+                reply_markup=pay_kb(url, f"💳 Оплатить {int(draft.price_kgs)} сом"),
+            )
+            return
+        _payment_links.pop((telegram_id, LIFETIME_LINK_KEY), None)
+
+    try:
+        draft = await asyncio.to_thread(db.create_lifetime_payment, telegram_id)
+    except LookupError:
+        await callback.message.answer(subscribe_error_text())
+        return
+    if not draft.ok:
+        sale = await asyncio.to_thread(db.lifetime_sale_snapshot)
+        await callback.message.answer(
+            lifetime_unavailable_text(draft.reason, sale, seat_no=draft.seat_no)
+        )
+        return
+
+    result = await asyncio.to_thread(
+        init_payment,
+        order_id=draft.order_id,
+        amount=draft.price_kgs,
+        description="Пожизненный доступ «Основатель»",
+    )
+    if not result.ok or not result.redirect_url:
+        # Резерв истечёт сам через LIFETIME_RESERVATION_MINUTES.
+        await callback.message.answer(subscribe_error_text())
+        return
+    _payment_links[(telegram_id, LIFETIME_LINK_KEY)] = (
+        time.monotonic(),
+        draft,
+        result.redirect_url,
+    )
+    await callback.message.answer(
+        lifetime_confirm_text(draft, settings.lifetime_reservation_minutes),
+        reply_markup=pay_kb(result.redirect_url, f"💳 Оплатить {int(draft.price_kgs)} сом"),
+    )
+
+
+@router.chat_join_request()
+async def on_lifetime_group_join(request: ChatJoinRequest) -> None:
+    """Заявка в закрытую группу основателей: одобряем только владельцев места.
+
+    Ссылка-приглашение с заявкой (а не «одна ссылка на человека»): утёкшая
+    ссылка ничего не даёт — решает бот по `lifetime_seats`. Заявки в другие
+    чаты (бот может быть админом и там) не трогаем.
+    """
+    settings = get_settings()
+    group_id = settings.lifetime_group_chat_id.strip()
+    if not group_id or str(request.chat.id) != group_id:
+        return
+    allowed = await asyncio.to_thread(db.lifetime_join_allowed, request.from_user.id)
+    try:
+        if allowed:
+            await request.approve()
+        else:
+            await request.decline()
+    except TelegramAPIError:
+        logger.exception("lifetime group: join request of %s failed", request.from_user.id)
 
 
 @router.callback_query(PlanCB.filter())
@@ -386,7 +589,9 @@ async def cb_plan_selected(callback: CallbackQuery, callback_data: PlanCB) -> No
 # а не заводит новый pending + запрос в Finik (п. К8: мусор в `payments`,
 # `payment_created` на каждое нажатие в воронке, нагрузка на чужой API).
 # Память процесса: после рестарта — просто новый платёж, как раньше.
-_payment_links: dict[tuple[int, str], tuple[float, db.PaymentDraft, str]] = {}
+_payment_links: dict[tuple[int, str], tuple[float, object, str]] = {}
+# Ключ ссылки места «Основателя» в том же кэше (код тарифа не совпадёт).
+LIFETIME_LINK_KEY = "lifetime"
 
 
 async def _reused_payment(telegram_id: int, plan_code: str):
@@ -475,6 +680,7 @@ def _status_text(info) -> str:
         schedule=info.schedule,
         tier=info.tier,
         paused_at=info.paused_at,
+        lifetime_seat_no=getattr(info, "lifetime_seat_no", None),
     )
 
 
@@ -534,6 +740,8 @@ def _filter_summary(item: db.FilterDTO) -> str:
         year_to=item.year_to,
         mileage_max_km=item.mileage_max_km,
         price_max_usd=item.price_max_usd,
+        price_min_usd=item.price_min_usd,
+        below_market_min_usd=item.below_market_min_usd,
         below_market_only=item.below_market_only,
         below_market_percent=item.below_market_percent,
         skip_foreign=item.skip_foreign,
@@ -541,6 +749,8 @@ def _filter_summary(item: db.FilterDTO) -> str:
         brand_group=item.brand_group,
         max_age_years=item.max_age_years,
         fuel_groups=item.fuel_groups,
+        brand_names=item.brand_names,
+        models_by_brand=item.models_by_brand(),
     )
 
 
@@ -558,7 +768,7 @@ def _priority_level(item: db.FilterDTO) -> int:
     """Уровень фильтра — зеркало `matching.filter_priority`, но по DTO."""
     if item.below_market_only:
         return PRIORITY_BELOW_MARKET
-    if item.brand_name is not None or item.model_name is not None or item.brand_group:
+    if item.brand_name is not None or item.model_name is not None or item.brand_group or item.brand_ids or item.models:
         return PRIORITY_SPECIFIC
     return PRIORITY_ALL_CARS
 
@@ -647,8 +857,11 @@ async def block_menu_cb(query: CallbackQuery, callback_data: BlockMenuCB) -> Non
         with suppress(TelegramAPIError):
             await query.message.edit_reply_markup(reply_markup=None)
         return
+    listing_id = await _button_listing(query, callback_data.listing_id)
+    if listing_id is None:
+        return
 
-    options = await asyncio.to_thread(db.block_options, callback_data.listing_id)
+    options = await asyncio.to_thread(db.block_options, listing_id)
     if options is None:
         await query.answer("Объявление больше недоступно", show_alert=True)
         return
@@ -656,7 +869,7 @@ async def block_menu_cb(query: CallbackQuery, callback_data: BlockMenuCB) -> Non
     with suppress(TelegramAPIError):
         await query.message.edit_reply_markup(
             reply_markup=block_choice_kb(
-                callback_data.listing_id,
+                listing_id,
                 brand_name=options.brand_name,
                 model_name=options.model_name,
                 city=options.city,
@@ -666,11 +879,14 @@ async def block_menu_cb(query: CallbackQuery, callback_data: BlockMenuCB) -> Non
 
 @router.callback_query(BlockCB.filter())
 async def block_add_cb(query: CallbackQuery, callback_data: BlockCB) -> None:
+    listing_id = await _button_listing(query, callback_data.listing_id)
+    if listing_id is None:
+        return
     try:
         result = await asyncio.to_thread(
             db.add_block_from_listing,
             query.from_user.id,
-            callback_data.listing_id,
+            listing_id,
             callback_data.kind,
         )
     except LookupError:
@@ -700,11 +916,14 @@ async def hide_cb(query: CallbackQuery, callback_data: HideCB) -> None:
     Клавиатуру карточки заменяем на «↩️ Вернуть …» + прежнюю ссылку: подпись
     к фото edit_text не меняется, а кнопки — одинаково и у фото, и у текста.
     """
-    if not await _card_tap_allowed(query, "hide", callback_data.listing_id):
+    listing_id = await _button_listing(query, callback_data.listing_id)
+    if listing_id is None:
+        return
+    if not await _card_tap_allowed(query, "hide", listing_id):
         return
     try:
         result = await asyncio.to_thread(
-            db.hide_from_listing, query.from_user.id, callback_data.listing_id
+            db.hide_from_listing, query.from_user.id, listing_id
         )
     except LookupError:
         await query.answer("Отправьте /start, чтобы начать пользоваться ботом", show_alert=True)
@@ -725,13 +944,30 @@ async def hide_cb(query: CallbackQuery, callback_data: HideCB) -> None:
                 hidden_kb(
                     result.label,
                     result.block_id,
-                    callback_data.listing_id,
+                    listing_id,
                     markup_url(query.message.reply_markup),
                     photos=has_photos_button(query.message.reply_markup),
                 ),
                 more_rows(query.message.reply_markup),
             )
         )
+
+
+BUTTON_STALE_TEXT = "Кнопка устарела — откройте карточку из свежего сообщения."
+
+
+async def _button_listing(query: CallbackQuery, raw: int) -> int | None:
+    """id объявления из кнопки карточки (`keyboards.ButtonListing`): токен → id, число из
+    кнопок до 03.12 приходит как −id. И то и другое — только если бот показывал это
+    объявление этому человеку (рассылка, превью фильтра, витрина — `db.was_sent_to`):
+    `callback_data` присылает клиент, и чужой токен (скопированный со страницы сайта)
+    иначе открывал бы фото и WhatsApp продавца. Иначе → None и «кнопка устарела»."""
+    listing_id = abs(raw)
+    if listing_id and await asyncio.to_thread(db.was_sent_to, query.from_user.id, listing_id):
+        return listing_id
+    with suppress(TelegramAPIError):
+        await query.answer(BUTTON_STALE_TEXT, show_alert=True)
+    return None
 
 
 async def _card_tap_allowed(query: CallbackQuery, action: str, listing_id: int) -> bool:
@@ -749,7 +985,10 @@ async def _card_tap_allowed(query: CallbackQuery, action: str, listing_id: int) 
 @router.callback_query(UnhideCB.filter())
 async def unhide_cb(query: CallbackQuery, callback_data: UnhideCB) -> None:
     """«↩️ Вернуть»: снять запрет и вернуть карточке кнопки «Не то»/«Открыть»."""
-    if not await _card_tap_allowed(query, "unhide", callback_data.listing_id):
+    listing_id = await _button_listing(query, callback_data.listing_id)
+    if listing_id is None:
+        return
+    if not await _card_tap_allowed(query, "unhide", listing_id):
         return
     deleted = await asyncio.to_thread(db.delete_block, query.from_user.id, callback_data.block_id)
     await query.answer("Вернул в выдачу" if deleted else "Уже возвращено")
@@ -758,7 +997,7 @@ async def unhide_cb(query: CallbackQuery, callback_data: UnhideCB) -> None:
     with suppress(TelegramAPIError):
         await query.message.edit_reply_markup(
             reply_markup=with_rows(
-                card_kb(callback_data.listing_id, url, photos=had_photos)
+                card_kb(listing_id, url, photos=had_photos)
                 if url
                 else None,
                 more_rows(query.message.reply_markup),
@@ -783,7 +1022,9 @@ async def photos_cb(query: CallbackQuery, callback_data: PhotosCB) -> None:
     сразу, а давно не виденное (`BOT_PHOTOS_RECHECK_HOURS`) сначала проверяем
     на источнике — фото на CDN переживают объявление. Двойной тап гасит дебаунс.
     """
-    listing_id = callback_data.listing_id
+    listing_id = await _button_listing(query, callback_data.listing_id)
+    if listing_id is None:
+        return
     user_id = query.from_user.id
     if not photos.debounce(user_id, listing_id):
         await query.answer("Уже отправляю")
@@ -947,15 +1188,16 @@ async def _remember_phone(gallery: db.Gallery, card: photos.Card) -> str | None:
 
 
 async def _send_album(message: Message, album: list[str], reply_to: int) -> None:
-    """Один альбом (или хвост из одного фото) — по file_id из кэша, где он есть.
+    """Один альбом (или хвост из одного фото). Лесенка, как у карточек
+    (`photo_upload`): file_id из кэша, где он есть → файлы, скачанные самим ботом
+    → ссылки → ссылки с `?cb=`. Следующая ступень — только если Telegram не взял
+    картинку; ошибка последней ступени уходит наверх («не удалось загрузить»).
 
-    Кэш общий с карточками (`notifier`): повторный альбом Telegram не качает с
-    CDN. Отвергнутый file_id (Telegram его забыл) — забываем и повторяем по
-    ссылкам; ошибка по ссылкам уходит наверх (там «не удалось загрузить»).
+    Кэш file_id общий с карточками (`notifier`). Отвергнутый file_id —
+    забываем, фото докачиваем ступенями ниже.
     """
-    cached = [notifier.cached_photo_id(url) or url for url in album]
 
-    async def send(media: list[str]) -> list:
+    async def send(media: list) -> list:
         if len(media) == 1:  # альбом — минимум 2 фото
             sent = await message.answer_photo(media[0], reply_to_message_id=reply_to)
             return [sent]
@@ -964,14 +1206,44 @@ async def _send_album(message: Message, album: list[str], reply_to: int) -> None
         )
         return list(sent or [])
 
-    if cached != album:
+    cached = {url: notifier.cached_photo_id(url) for url in album}
+    to_fetch = [url for url in album if cached[url] is None]
+    files = await photo_upload.fetch_many(to_fetch) if to_fetch else {}
+
+    def build(mode: str) -> list:
+        if mode == "cache":  # что есть в кэше, остальное файлом или ссылкой
+            return [cached[url] or files.get(url) or url for url in album]
+        if mode == "files":  # файлы вместо ссылок там, где скачали
+            return [files.get(url) or cached[url] or url for url in album]
+        if mode == "urls":
+            return [cached[url] or url for url in album]
+        return [cached[url] or photo_upload.cache_busted(url) for url in album]  # urls_cb
+
+    modes = ["cache"] if any(cached.values()) else []
+    modes += ["files"] if files else []
+    modes += ["urls", "urls_cb"]
+
+    sent: list = []
+    last_error: TelegramBadRequest | None = None
+    tried: list[list] = []
+    for mode in modes:
+        step = build(mode)
+        if mode != "urls_cb" and step in tried:
+            continue
+        tried.append(step)
         try:
-            sent = await send(cached)
-        except TelegramBadRequest:
-            notifier.forget_photo_ids(album)
-            sent = await send(album)
+            sent = await send(step)
+            break
+        except TelegramBadRequest as exc:
+            if not notifier.is_photo_fetch_error(exc):
+                raise
+            if mode == "cache":  # file_id отвергнут — дальше без кэша
+                notifier.forget_photo_ids(album)
+                cached = {url: None for url in album}
+            last_error = exc
     else:
-        sent = await send(album)
+        assert last_error is not None
+        raise last_error
     for url, item in zip(album, sent):
         sizes = getattr(item, "photo", None)
         if sizes:
@@ -1139,7 +1411,8 @@ def showcase_limit_text(minutes: int) -> str:
 async def _send_showcase_page(message: Message, *, offset: int, fresh: bool = False) -> None:
     """3 карточки витрины, под последней — «Показать ещё 3 лучших».
 
-    Не пишется в sent_notifications: это не рассылка, и показанная здесь машина
+    Не пишется в sent_notifications (показ — в bot_shown_listings, для кнопок
+    карточек): это не рассылка, и показанная здесь машина
     всё равно придёт по фильтру, если подходит. Показанное запоминается на 30 минут
     (`showcase.mark_seen`), чтобы превью фильтра и повторное «Лучшее сейчас» не
     повторяли те же машины; `fresh` — начать с первой непоказанной.
@@ -1153,6 +1426,7 @@ async def _send_showcase_page(message: Message, *, offset: int, fresh: bool = Fa
         return
     if offset == 0:
         await message.answer(SHOWCASE_INTRO_TEXT)
+    await _remember_shown(message.chat.id, page)
     await send_notifications(
         message.bot,
         page,
@@ -1238,8 +1512,8 @@ async def _panel_markup(data: dict) -> tuple[str, object]:
     brands = models = ()
     if step == fp.STEP_BRAND:
         brands = await asyncio.to_thread(db.list_brands)
-    elif step == fp.STEP_MODEL and draft.get("brand_id"):
-        models = await asyncio.to_thread(db.list_models, draft["brand_id"])
+    elif step == fp.STEP_MODEL and fp.current_model_brand(draft) is not None:
+        models = await asyncio.to_thread(db.list_models, fp.current_model_brand(draft))
     text = fp.render_text(draft, step, editing=editing, notice=data.get("notice"))
     markup = fp.render_keyboard(
         draft,
@@ -1378,27 +1652,39 @@ async def cb_panel(query: CallbackQuery, callback_data: fp.PanelCB, state: FSMCo
     elif action == "mpage" and value.lstrip("-").isdigit():
         updates["model_page"] = int(value)
     else:
-        draft, advance = fp.apply_choice(data["draft"], action, value)
-        if action == "brand" and draft.get("brand_id"):
-            brands = await asyncio.to_thread(db.list_brands)
-            brand = next((b for b in brands if b.id == draft["brand_id"]), None)
-            if brand is None:
-                await query.answer("Такой марки больше нет", show_alert=True)
-                return
-            draft["brand_name"] = brand.name
+        brands = await asyncio.to_thread(db.list_brands) if action in ("brand", "group") else ()
+        if fp.brand_limit_reached(data["draft"], action, value, brands):
+            await query.answer(
+                f"В одном фильтре - до {MAX_FILTER_BRANDS} марок. Снимите лишнюю или выберите «Все марки».",
+                show_alert=True,
+            )
+            return
+        if fp.model_limit_reached(data["draft"], action, value):
+            await query.answer(
+                f"В одном фильтре - до {MAX_FILTER_MODELS} моделей. Снимите лишнюю.", show_alert=True
+            )
+            return
+        models = ()
+        current = fp.current_model_brand(data["draft"])
+        if action == "model" and value not in ("", "0") and current is not None:
+            models = await asyncio.to_thread(db.list_models, current)
+        draft, advance = fp.apply_choice(data["draft"], action, value, brands, models)
+        if action == "brand" and value not in ("", "0") and draft is data["draft"]:
+            await query.answer("Такой марки больше нет", show_alert=True)
+            return
+        if action == "model" and value not in ("", "0") and draft is data["draft"]:
+            await query.answer("Такой модели нет", show_alert=True)
+            return
+        if action in ("brand", "group", "mbrand"):
             updates["model_page"] = 0
-        if action == "model" and draft.get("car_model_id"):
-            models = await asyncio.to_thread(db.list_models, draft.get("brand_id") or 0)
-            model = next((m for m in models if m.id == draft["car_model_id"]), None)
-            if model is None:
-                await query.answer("Такой модели нет", show_alert=True)
-                return
-            draft["model_name"] = model.name
+        if action == "mbrand":
+            # «модели ▸» нажимают и на шаге марок — открываем шаг моделей.
+            updates["step"] = fp.STEP_MODEL
         updates["draft"] = draft
         if advance:
             step = data["step"]
-            # «Все марки» и группа марок — модель выбирать не из чего, сразу к годам.
-            if action in ("brand", "group") and not draft.get("brand_id"):
+            # «Все марки» — модель выбирать не из чего, сразу к годам.
+            if action in ("brand", "group", "bdone") and not fp.draft_brand_ids(draft):
                 step = fp.STEP_MODEL
             updates["step"] = fp.next_step(step)
     await state.update_data(**updates)
@@ -1451,10 +1737,19 @@ async def panel_text(message: Message, state: FSMContext) -> None:
     нет прав) — тогда просто оставляем.
     """
     data = await state.get_data()
-    draft, notice = fp.apply_text(data["draft"], data["step"], message.text)
+    brands = catalog = ()
+    if data["step"] in (fp.STEP_BRAND, fp.STEP_MODEL):
+        # Поиск марки/модели текстом (задача 102 п.4).
+        brands = await asyncio.to_thread(db.list_brands)
+        catalog = await asyncio.to_thread(db.list_catalog_models)
+    draft, notice = fp.apply_text(data["draft"], data["step"], message.text, brands=brands, catalog=catalog)
     updates = {"draft": draft, "notice": notice}
     if notice is None:
         updates["step"] = fp.next_step(data["step"])
+    elif len(draft.get("models") or ()) > len(data["draft"].get("models") or ()):
+        # Нашли модель — показываем модели её марки (там она уже отмечена).
+        updates["step"] = fp.STEP_MODEL
+        updates["model_page"] = 0
     await state.update_data(**updates)
     with suppress(TelegramAPIError):
         await message.delete()
@@ -1749,6 +2044,23 @@ async def _menu_show(message: Message, screen: ms.Screen) -> None:
     except TelegramBadRequest as error:
         if "message is not modified" not in str(error):
             raise
+
+
+@router.message(Command("login"))
+async def cmd_login(message: Message) -> None:
+    """Вход на сайт: одноразовая ссылка → сессия в куке. Роль на сайте
+    (пользователь / подписчик / админ) считается по доступу в боте."""
+    settings = get_settings()
+    if not settings.site_url:
+        return  # сайт ещё не запущен — команды для человека нет
+    token = await asyncio.to_thread(db.issue_site_login_token, message.from_user.id)
+    if token is None:
+        await message.answer("Сначала отправьте /start — затем /login.")
+        return
+    await message.answer(
+        site_login_text(settings.site_login_token_ttl_minutes),
+        reply_markup=pay_kb(settings.site_login_url(token), "🌐 Открыть сайт"),
+    )
 
 
 @router.message(Command("admin"))

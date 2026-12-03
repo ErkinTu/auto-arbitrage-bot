@@ -178,6 +178,7 @@ Unique: `car_model_id + name`.
 | `is_active` | boolean | активно ли объявление |
 | `source_created_at` | timestamptz | дата создания в источнике |
 | `source_upped_at` | timestamptz | дата поднятия в источнике |
+| `source_updated_at` | timestamptz | обновлено продавцом = max(создано, поднято); ключ ленты «Свежие» вместе с `first_seen_at` (задача 99) |
 | `first_seen_at` | timestamptz | впервые увидели |
 | `last_seen_at` | timestamptz | последний раз увидели |
 | `deactivated_at` | timestamptz | когда деактивировано |
